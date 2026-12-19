@@ -3,11 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
-    # A release is vMAJOR.MINOR.PATCH, or that with a pre-release part. Build metadata
-    # ("+...") is left out: an image tag cannot carry it.
+    # A release is vMAJOR.MINOR.PATCH, or that with a pre-release part. These filters only
+    # pick the candidates (a filter's brackets take letters and digits alone); the first
+    # step of the first job checks the tag exactly, and every other job waits for that one.
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-[0-9A-Za-z.-]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   pull_request:
 
 permissions:
@@ -21,6 +22,18 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
+      # Build metadata ("+...") is refused: an image tag cannot carry it.
+      - name: A release tag is a version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ! [[ "$TAG" =~ $version ]]; then
+            echo "::error::$TAG is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Toolchain image

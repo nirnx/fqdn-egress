@@ -21,9 +21,14 @@ generate: toolchain
 test: toolchain
 	$(RUN) --privileged -v /sys/fs/bpf:/sys/fs/bpf -e FQDN_EGRESS_KERNEL_TESTS=required $(TOOLCHAIN) go test -count=1 -race ./...
 
+# GitHub refuses a workflow file with a mistake in it before any job runs, so the file is
+# checked here, where a pull request sees the result.
+ACTIONLINT ?= rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
 lint: toolchain
 	$(RUN) $(TOOLCHAIN) sh -c 'test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; } && go vet ./...'
 	helm lint deploy/chart/fqdn-egress
+	docker run --rm -v $(CURDIR):/repo -w /repo $(ACTIONLINT) -color=false
 
 image:
 	docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) .
