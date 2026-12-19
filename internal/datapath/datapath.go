@@ -884,7 +884,8 @@ func (d *Datapath) Collect(live func(ifindex uint32) bool) (Usage, error) {
 	return u, err
 }
 
-// monotonic is the clock bpf_ktime_get_ns reads.
+// monotonic is the clock the programs date their entries by (they read it as of the last
+// tick, so theirs is never ahead of this one).
 func monotonic() uint64 {
 	var ts unix.Timespec
 	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)

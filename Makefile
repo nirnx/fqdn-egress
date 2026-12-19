@@ -6,7 +6,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 TOOLCHAIN ?= fqdn-egress-toolchain
 RUN        = docker run --rm -v $(CURDIR):/src -v fqdn-egress-go:/go -w /src
 
-.PHONY: toolchain generate test lint image chart
+.PHONY: toolchain generate test bench lint image chart
 
 toolchain:
 	docker build --target toolchain -t $(TOOLCHAIN) .
@@ -20,6 +20,11 @@ generate: toolchain
 # all of that, so a test that would skip for the lack of it fails instead.
 test: toolchain
 	$(RUN) --privileged -v /sys/fs/bpf:/sys/fs/bpf -e FQDN_EGRESS_KERNEL_TESTS=required $(TOOLCHAIN) go test -count=1 -race ./...
+
+# What a run of each program costs by the kind of packet, timed by the kernel itself: the
+# column kernel-ns/op (see internal/datapath/bench_test.go).
+bench: toolchain
+	$(RUN) --privileged -v /sys/fs/bpf:/sys/fs/bpf -e FQDN_EGRESS_KERNEL_TESTS=required $(TOOLCHAIN) go test -run '^$$' -bench . ./internal/datapath
 
 # GitHub refuses a workflow file with a mistake in it before any job runs, so the file is
 # checked here, where a pull request sees the result.

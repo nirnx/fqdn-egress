@@ -26,7 +26,7 @@ import (
 // lacking skips a test that lacks what it needs. Where everything is known to be there
 // (`make test`, and so CI) it fails the test instead: a run that loaded nothing into the
 // kernel must not pass for one that did.
-func lacking(t *testing.T, format string, args ...any) {
+func lacking(t testing.TB, format string, args ...any) {
 	t.Helper()
 	if os.Getenv("FQDN_EGRESS_KERNEL_TESTS") == "required" {
 		t.Fatalf(format, args...)
@@ -60,13 +60,13 @@ type skb struct {
 }
 
 type harness struct {
-	t        *testing.T
+	t        testing.TB
 	d        *Datapath
 	if1, if2 uint32
 	id       uint16
 }
 
-func load(t *testing.T, tweak func(*Options)) *harness {
+func load(t testing.TB, tweak func(*Options)) *harness {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		lacking(t, "needs root")

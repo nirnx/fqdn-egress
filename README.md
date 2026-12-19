@@ -224,6 +224,53 @@ until the nodes are replaced. To remove them, first upgrade with `--set cleanup=
 which makes every node run `fqdn-egress cleanup`, wait for that rollout to finish (a pod
 is ready when its node is clean), then uninstall.
 
+## What it costs
+
+Measured on EKS 1.37 with Bottlerocket (kernel 6.18) on a `c6a.xlarge` node (AMD EPYC 7R13,
+4 vCPUs), beside the VPC CNI's network policy agent 1.5 in strict mode. Client and server
+were two pods on that one node, so that the network card was not the limit and every
+packet's cost showed.
+
+**One run of a program**, by the kind of packet. The first column is the program alone, run
+by the kernel on a hand-made packet (`make bench`; 30 ns of each figure is the call itself).
+The second is live traffic, from the kernel's own statistics (`kernel.bpf_stats_enabled`),
+with cold caches and the statistics' own cost in it.
+
+| Packet | Alone | Live |
+|---|---|---|
+| Data packet of an open connection | 80 ns | 200 ns in bulk traffic, 400 ns in sparse |
+| Packet fqdn-egress leaves to the policy engine | 70 to 90 ns | 160 to 210 ns in bulk, 400 ns in sparse |
+| Packets of short connections (one request each) | 610 ns for the first | 660 ns on average from the pod, 370 ns to it |
+| DNS query | 440 ns | 2.1 µs |
+| DNS answer: no such name, or a name without a rule | 0.9 µs | 1.9 to 2.5 µs |
+| DNS answer: a name of the policy, 8 addresses | 3.6 µs | 7.3 µs |
+| DNS answer: 32 addresses | 11.4 µs | |
+
+For comparison, the policy agent's own programs on the same interface took 300 to 360 ns a
+packet in bulk traffic and 540 to 640 ns in sparse traffic.
+
+**End to end**, four rounds of each, in turns. "By name" is traffic fqdn-egress passes, which
+skips the policy agent's programs on the pod's interface; "both" is a pod that has
+fqdn-egress rules and talks to something a NetworkPolicy allows, so both run on every packet.
+
+| | NetworkPolicy alone | By name | Both |
+|---|---|---|---|
+| TCP upload, one stream | 25.2 Gbit/s | 26.0 Gbit/s | 24.6 Gbit/s |
+| TCP download, one stream | 24.9 Gbit/s | 25.3 Gbit/s | 23.8 Gbit/s |
+| HTTP on one connection | 9,070 requests/s, 109.8 µs each | 9,160, 108.7 µs | 8,950, 111.3 µs |
+| HTTP, a new connection a request | 566 µs each | 566 µs | 577 µs |
+| The same with a DNS lookup each time | 5.5 ms each | 5.6 ms | 5.6 ms |
+
+The streams ran at 24 to 27 Gbit/s from round to round, so their differences are within
+that spread; the request figures were steady to a percent. In short: reaching a name
+through fqdn-egress costs no more than reaching an address through a NetworkPolicy, and a
+pod that has rules pays one to four percent on its other traffic at rates only a benchmark
+on one node gets to.
+
+**On a node** the maps take 18 MiB of kernel memory at their default sizes, whatever is in
+them, and the agent 35 MB. The agent is not in the path of packets: over a quarter of an
+hour of these tests (65,000 connections) it used 0.8 s of CPU.
+
 ## Develop
 
 Everything that needs clang or a Linux kernel runs in a toolchain container:
@@ -231,6 +278,7 @@ Everything that needs clang or a Linux kernel runs in a toolchain container:
 ```sh
 make generate   # compile bpf/fqdn_egress.c into internal/datapath
 make test       # runs the programs in the kernel on hand-made packets; needs Linux 6.6+
+make bench      # what a run of each program costs, timed by the kernel
 make lint
 make image
 ```

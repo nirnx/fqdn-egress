@@ -78,7 +78,7 @@ struct allow_key {
 /* Several names can resolve to one address. Each rule that vouches for it has
  * a slot, so that a rule that goes away takes only its own word along. */
 struct allow_val {
-	__u64 until[SLOTS];	/* bpf_ktime_get_ns() at which the slot stops counting; 0: empty */
+	__u64 until[SLOTS];	/* clock() at which the slot stops counting; 0: empty */
 	__u32 rule[SLOTS];	/* the rule whose name the address was learned for */
 };
 
@@ -91,7 +91,7 @@ struct flow_key {
 };
 
 struct flow_val {
-	__u64 expires;		/* bpf_ktime_get_ns() at which the flow is forgotten */
+	__u64 expires;		/* clock() at which the flow is forgotten */
 	__u32 closing;		/* a FIN or RST was seen */
 	__u32 rule;		/* the rule that passed its first packet */
 };
@@ -106,7 +106,7 @@ struct query_key {
 };
 
 struct query_val {
-	__u64 asked;		/* bpf_ktime_get_ns() at which the query left */
+	__u64 asked;		/* clock() at which the query left */
 	__be32 resolver;	/* where it went */
 	__u32 pad;
 };
@@ -280,6 +280,14 @@ struct dns_rr {
 	__be32 ttl;
 	__be16 rdlen;
 } __attribute__((packed));
+
+/* The time everything here is dated by: CLOCK_MONOTONIC as of the last tick. Lifetimes
+ * are seconds and more, so a tick's precision is plenty, and reading it costs a few
+ * nanoseconds on every packet where the exact clock costs tens. */
+static __always_inline __u64 clock(void)
+{
+	return bpf_ktime_get_coarse_ns();
+}
 
 static __always_inline void count(__u32 idx)
 {
@@ -748,7 +756,7 @@ int fqdn_from_pod(struct __sk_buff *skb)
 			return TCX_NEXT;
 		qk.id = h.id;
 		qk.question = w->question;
-		qv.asked = bpf_ktime_get_ns();
+		qv.asked = clock();
 		bpf_map_update_elem(&fqdn_queries, &qk, &qv, BPF_ANY);
 		count(C_DNS_QUERIES);
 		return TCX_NEXT;
@@ -765,7 +773,7 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	if ((void *)(tcp + 1) > end)
 		return TCX_NEXT;
 
-	now = bpf_ktime_get_ns();
+	now = clock();
 	fk.ifindex = skb->ifindex;
 	fk.pod_addr = ip->saddr;
 	fk.pod_port = tcp->source;
@@ -838,7 +846,7 @@ int fqdn_to_pod(struct __sk_buff *skb)
 		 * another, whatever its ports: the policy engine judges it. */
 		if (tcp->syn && !tcp->ack)
 			return TCX_NEXT;
-		now = bpf_ktime_get_ns();
+		now = clock();
 		fk.ifindex = skb->ifindex;
 		fk.pod_addr = ip->daddr;
 		fk.pod_port = tcp->dest;
@@ -881,7 +889,7 @@ int fqdn_to_pod(struct __sk_buff *skb)
 			return TCX_NEXT;
 		}
 		port = udp->dest;
-		learn_dns(skb, w, port, resolver, bpf_ktime_get_ns());
+		learn_dns(skb, w, port, resolver, clock());
 	}
 	return TCX_NEXT;
 }
