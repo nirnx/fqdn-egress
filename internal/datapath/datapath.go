@@ -150,7 +150,7 @@ func Load(opts Options) (*Datapath, error) {
 		if errors.As(err, &verr) {
 			return nil, fmt.Errorf("the kernel's verifier refused a program: %+v", verr)
 		}
-		return nil, fmt.Errorf("loading the programs (they need Linux 6.6 or newer): %w", err)
+		return nil, fmt.Errorf("loading the programs (they need Linux 6.6 or newer): %w", denied(err))
 	}
 
 	d := &Datapath{
@@ -195,6 +195,19 @@ func Load(opts Options) (*Datapath, error) {
 // Open opens what an agent left pinned at pinPath, without loading programs: enough to
 // find its programs on the host's interfaces and to remove everything. Maps that are not
 // there, as after a start that failed halfway, are left out.
+// denied says what a bare "permission denied" does not. Under SELinux a map or program has
+// the level of the process that made it, and a policy can keep a process of another level
+// off it (Bottlerocket's does: a container gets categories of its own unless its pod asks
+// for a level). The next agent pod is such a process unless all of them run at one level.
+func denied(err error) error {
+	if !errors.Is(err, unix.EACCES) {
+		return err
+	}
+	return fmt.Errorf("%w: with SELinux this is what the maps and programs of an agent that ran at another SELinux level answer; "+
+		"every agent of a node has to run at one level (the chart's securityContext.seLinuxOptions), "+
+		"and what an agent of another level left is deleted by a privileged process or goes with the node", err)
+}
+
 func Open(pinPath string) (*Datapath, error) {
 	if err := checkBPFFS(pinPath); err != nil {
 		return nil, err
@@ -217,7 +230,7 @@ func Open(pinPath string) (*Datapath, error) {
 		}
 		if err != nil {
 			d.Close()
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, fmt.Errorf("%s: %w", name, denied(err))
 		}
 		*m = opened
 	}

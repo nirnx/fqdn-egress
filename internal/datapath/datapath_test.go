@@ -4,6 +4,7 @@ package datapath
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/nirnx/fqdn-egress/internal/dnsname"
 	"github.com/nirnx/fqdn-egress/internal/policy"
@@ -1086,6 +1088,19 @@ func TestCollectionRevokes(t *testing.T) {
 	}
 	if u.Names != 1 || u.Addresses != 1 {
 		t.Errorf("after collecting: %+v, want one name and one address", u)
+	}
+}
+
+// A refusal by the kernel's access control comes with what to do about it, and stays the
+// error it was; any other error is passed on untouched.
+func TestDeniedExplains(t *testing.T) {
+	err := denied(fmt.Errorf("load pinned map: %w", unix.EACCES))
+	if !errors.Is(err, unix.EACCES) || !strings.Contains(err.Error(), "SELinux") {
+		t.Fatalf("an access error without its explanation: %v", err)
+	}
+	other := fmt.Errorf("load pinned map: %w", unix.ENOENT)
+	if got := denied(other); got != other {
+		t.Fatalf("another error was changed: %v", got)
 	}
 }
 

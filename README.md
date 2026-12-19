@@ -183,6 +183,11 @@ helm install fqdn-egress oci://ghcr.io/nirnx/charts/fqdn-egress \
 The chart installs the CRD, a DaemonSet on every node and its RBAC. The agent runs on the
 host's network as root with the capabilities `BPF`, `NET_ADMIN` and `PERFMON`; it is not
 privileged, has a read-only root file system and mounts only the host's BPF file system.
+Every agent pod runs at the SELinux level `s0` (`securityContext.seLinuxOptions`): a map or
+program has the level of the process that pinned it, and on a host whose policy holds BPF
+objects to it (Bottlerocket) an agent pod with categories of its own could not open what
+the pod before it left. Keep one level for all of them; what an agent of another level
+pinned is deleted by a privileged process or goes with the node.
 The image is built for `linux/amd64` and `linux/arm64`.
 
 Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):

@@ -94,6 +94,12 @@ securityContext:
     add: [BPF, NET_ADMIN, PERFMON]
   seccompProfile:
     type: RuntimeDefault
+  # One SELinux level for every pod of the agent. A container gets categories of its own
+  # otherwise, the maps and programs it pins get them too, and a policy that holds BPF
+  # objects to their categories (Bottlerocket's does) keeps the next agent pod off them:
+  # it could not start, and nothing could be cleaned up. Without SELinux this does nothing.
+  seLinuxOptions:
+    level: s0
 
 priorityClassName: system-node-critical
 nodeSelector:
