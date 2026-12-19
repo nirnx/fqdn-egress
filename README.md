@@ -319,4 +319,7 @@ make image
 
 ## License
 
-Apache-2.0. The eBPF programs in `bpf/` are dual-licensed GPL-2.0-only or BSD-2-Clause.
+MIT, see [LICENSE](LICENSE). The eBPF programs in `bpf/` can also be taken under
+GPL-2.0-only ([bpf/LICENSE.GPL-2.0](bpf/LICENSE.GPL-2.0)): the kernel asks programs that use
+its helpers to declare a licence it knows as compatible with its own, and they declare
+"Dual MIT/GPL".

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+// Copyright (c) 2026 nirnx
 /*
  * fqdn-egress: two tcx programs for the host side of a pod's veth.
  *
@@ -1041,4 +1042,4 @@ int fqdn_to_pod(struct __sk_buff *skb)
 	return TCX_NEXT;
 }
 
-char _license[] SEC("license") = "Dual BSD/GPL";
+char _license[] SEC("license") = "Dual MIT/GPL";

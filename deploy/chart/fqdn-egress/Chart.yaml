@@ -5,6 +5,8 @@ type: application
 home: https://github.com/nirnx/fqdn-egress
 sources:
   - https://github.com/nirnx/fqdn-egress
+annotations:
+  artifacthub.io/license: MIT
 # Both are set by the release workflow from the tag.
 version: 0.0.0
 appVersion: "main"
