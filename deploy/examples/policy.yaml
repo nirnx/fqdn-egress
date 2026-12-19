@@ -1,0 +1,29 @@
+# The pods labelled app=builder in this namespace may open TCP connections to GitHub, to any
+# S3 bucket of one region and to Google's APIs, whatever addresses those names have when a
+# pod asks. Everything else stays with the namespace's NetworkPolicies, which also have to
+# let the pods reach the cluster's DNS.
+apiVersion: fqdn-egress.nirnx.github.io/v1alpha1
+kind: FQDNEgressPolicy
+metadata:
+  name: builder
+  namespace: build
+spec:
+  podSelector:
+    matchLabels:
+      app: builder
+  egress:
+    - to:
+        - fqdns:
+            - github.com
+            - api.github.com
+            - codeload.github.com
+            - "*.githubusercontent.com"
+            - "*.s3.us-east-1.amazonaws.com"
+            - "*.googleapis.com"
+      ports:
+        - port: 443
+    - to:
+        - fqdns:
+            - github.com
+      ports:
+        - port: 22

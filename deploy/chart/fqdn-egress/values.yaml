@@ -1,0 +1,108 @@
+image:
+  repository: ghcr.io/nirnx/fqdn-egress
+  # tag defaults to the chart's appVersion. A digest, if given, is what gets pulled.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Addresses whose DNS answers are believed. Empty: the name servers of the agent's own
+# /etc/resolv.conf, which for a pod on the host's network with the DNS policy
+# ClusterFirstWithHostNet is the cluster's resolver, the one the kubelet gives every pod.
+# With NodeLocal DNSCache that is the cache's address.
+resolvers: []
+
+# Ranges no DNS answer can open. Empty: every range that is not on the internet (private,
+# shared, loopback, link-local, multicast, reserved). A name that resolves into one of them is
+# left to the NetworkPolicies.
+deniedCIDRs: []
+# Exceptions inside the denied ranges, for instance the subnets that hold VPC endpoints.
+allowedCIDRs: []
+
+# The AWS VPC CNI's prefix of pods' host interfaces (AWS_VPC_K8S_CNI_VETHPREFIX). With it the
+# agent finds a pod's interface by name before the pod has an address. Empty: only by the
+# host's route to the pod's address.
+vethPrefix: eni
+
+# The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.
+bpffs: /sys/fs/bpf
+
+# /metrics, /healthz, /readyz and /status, on the node's own addresses (the agent is on the
+# host's network).
+port: 9647
+logLevel: info
+# How often every pod is gone over again and expired entries are collected.
+resync: 30s
+
+flows:
+  # A connection that has been silent this long is forgotten: its next packet is the
+  # network policy engine's to judge.
+  idle: 15m
+  # A connection either side has closed is forgotten after this.
+  linger: 1m
+hold:
+  # An address stays allowed at least this long after the DNS answer that held it. Raise it
+  # for clients that keep an address longer than its TTL.
+  min: 2m
+  max: 24h
+# Sizes of the maps, for all pods of a node together. A full address or flow map evicts its
+# least recently used entry. Changing a size replaces the maps: open connections end.
+limits:
+  names: 16384
+  addresses: 65536
+  flows: 65536
+
+extraArgs: []
+
+# true: instead of the agent, every node runs `fqdn-egress cleanup`, which takes the programs
+# off all interfaces and deletes the maps. Set it and upgrade before uninstalling the chart;
+# an uninstall alone leaves the programs in place until the nodes are replaced.
+cleanup: false
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# The agent needs root for the BPF file system and three capabilities: BPF and PERFMON to
+# load the programs, NET_ADMIN to attach them. It does not need to be privileged.
+securityContext:
+  runAsUser: 0
+  runAsNonRoot: false
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+    add: [BPF, NET_ADMIN, PERFMON]
+  seccompProfile:
+    type: RuntimeDefault
+
+priorityClassName: system-node-critical
+nodeSelector:
+  kubernetes.io/os: linux
+# Every node that can run pods a policy selects needs the agent.
+tolerations:
+  - operator: Exists
+affinity: {}
+podAnnotations: {}
+podLabels: {}
+# A restart of the agent leaves the programs and what they know in place, so many nodes can
+# go at once.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 25%
+
+serviceAccount:
+  annotations: {}
+
+# A PodMonitor for the Prometheus Operator.
+podMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}

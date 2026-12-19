@@ -1,0 +1,95 @@
+package agent
+
+import (
+	"bufio"
+	"fmt"
+	"net/netip"
+	"os"
+	"strings"
+)
+
+// DefaultDenied are the ranges no DNS answer opens unless the agent is told otherwise:
+// everything that is not an address on the internet. A name that resolves into the cluster
+// or the network around it would otherwise get past the NetworkPolicies that govern them.
+var DefaultDenied = []string{
+	"0.0.0.0/8",      // this network
+	"10.0.0.0/8",     // private
+	"100.64.0.0/10",  // shared address space
+	"127.0.0.0/8",    // loopback
+	"169.254.0.0/16", // link-local: instance metadata, node-local services
+	"172.16.0.0/12",  // private
+	"192.0.0.0/24",   // protocol assignments
+	"192.168.0.0/16", // private
+	"198.18.0.0/15",  // benchmarking
+	"224.0.0.0/4",    // multicast
+	"240.0.0.0/4",    // reserved, broadcast
+}
+
+// ParsePrefixes reads a list of ranges.
+func ParsePrefixes(list []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, err
+		}
+		if !p.Addr().Is4() {
+			return nil, fmt.Errorf("%s: only IPv4 is supported", s)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
+
+// ParseAddrs reads a list of IPv4 addresses.
+func ParseAddrs(list []string) ([]netip.Addr, error) {
+	var out []netip.Addr
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, err
+		}
+		if !a.Is4() {
+			return nil, fmt.Errorf("%s: only IPv4 is supported", s)
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// ResolversFrom reads the name servers of a resolv.conf. An agent that runs on the host's
+// network with the DNS policy ClusterFirstWithHostNet has the cluster's resolver there: the
+// address the kubelet gives every pod.
+func ResolversFrom(path string) ([]netip.Addr, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []netip.Addr
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		if a, err := netip.ParseAddr(fields[1]); err == nil && a.Is4() {
+			out = append(out, a)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s names no IPv4 name server", path)
+	}
+	return out, nil
+}

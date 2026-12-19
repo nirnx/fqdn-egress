@@ -1,0 +1,103 @@
+// Package dnsname turns the names in a policy into what the eBPF programs compare: DNS wire
+// format in lower case.
+package dnsname
+
+import (
+	"fmt"
+	"strings"
+)
+
+// WireLen is the longest name or wildcard suffix a rule can hold, in wire format with its
+// terminator: NAME_LEN in bpf/fqdn_egress.c.
+const WireLen = 64
+
+// Pattern is one entry of a policy's fqdns: a name, or with Wildcard every name below it.
+type Pattern struct {
+	// Name is in lower case with no trailing dot. For a wildcard it is what follows "*.".
+	Name     string
+	Wildcard bool
+}
+
+// Parse reads a name such as "api.example.com" or a wildcard such as "*.example.com".
+//
+// A wildcard stands for one or more whole labels in front of its suffix, at any depth, and
+// never for the suffix itself. Both forms need at least two labels, so that no rule covers a
+// top-level domain.
+func Parse(s string) (Pattern, error) {
+	p := Pattern{Name: strings.ToLower(strings.TrimSuffix(s, "."))}
+	if rest, ok := strings.CutPrefix(p.Name, "*."); ok {
+		p.Name, p.Wildcard = rest, true
+	}
+	labels := strings.Split(p.Name, ".")
+	if len(labels) < 2 {
+		return Pattern{}, fmt.Errorf("%q: a name needs at least two labels", s)
+	}
+	wire := 1
+	for _, l := range labels {
+		if err := checkLabel(l); err != nil {
+			return Pattern{}, fmt.Errorf("%q: %w", s, err)
+		}
+		wire += 1 + len(l)
+	}
+	if wire > WireLen {
+		return Pattern{}, fmt.Errorf("%q: longer than %d bytes in wire format; a wildcard on its parent covers it", s, WireLen)
+	}
+	return p, nil
+}
+
+func checkLabel(l string) error {
+	if l == "" {
+		return fmt.Errorf("empty label")
+	}
+	if len(l) > 63 {
+		return fmt.Errorf("label %q is longer than 63 characters", l)
+	}
+	if l[0] == '-' || l[len(l)-1] == '-' {
+		return fmt.Errorf("label %q starts or ends with a hyphen", l)
+	}
+	for _, c := range []byte(l) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return fmt.Errorf("label %q has a character other than a letter, a digit, - or _", l)
+		}
+	}
+	return nil
+}
+
+func (p Pattern) String() string {
+	if p.Wildcard {
+		return "*." + p.Name
+	}
+	return p.Name
+}
+
+// Wire is the name in DNS wire format, zero padded. p comes from Parse, so it fits.
+func (p Pattern) Wire() [WireLen]byte {
+	var w [WireLen]byte
+	i := 0
+	for _, l := range strings.Split(p.Name, ".") {
+		w[i] = byte(len(l))
+		i += 1 + copy(w[i+1:], l)
+	}
+	return w
+}
+
+// Covers reports whether the wildcard p covers the name: name lies below p's suffix.
+func (p Pattern) Covers(name string) bool {
+	return p.Wildcard && strings.HasSuffix(name, "."+p.Name)
+}
+
+// FromWire reads a wire-format name back, for display.
+func FromWire(w []byte) string {
+	var labels []string
+	for i := 0; i < len(w) && w[i] != 0; {
+		n := int(w[i])
+		if i+1+n > len(w) {
+			break
+		}
+		labels = append(labels, string(w[i+1:i+1+n]))
+		i += 1 + n
+	}
+	return strings.Join(labels, ".")
+}

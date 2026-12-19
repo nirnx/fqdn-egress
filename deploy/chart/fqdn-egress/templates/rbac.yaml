@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "fqdn-egress.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fqdn-egress.labels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "fqdn-egress.fullname" . }}
+  labels:
+    {{- include "fqdn-egress.labels" . | nindent 4 }}
+rules:
+  # Each agent watches the pods of its own node and every policy.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [fqdn-egress.nirnx.github.io]
+    resources: [fqdnegresspolicies]
+    verbs: [get, list, watch]
+  # A warning on a pod whose policy cannot be put in force as written.
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "fqdn-egress.fullname" . }}
+  labels:
+    {{- include "fqdn-egress.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "fqdn-egress.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "fqdn-egress.fullname" . }}
+    namespace: {{ .Release.Namespace }}

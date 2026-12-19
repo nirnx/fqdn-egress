@@ -1,0 +1,11 @@
+apiVersion: v2
+name: fqdn-egress
+description: Egress by DNS name for pods, enforced with eBPF beside the cluster's network policy engine
+type: application
+home: https://github.com/nirnx/fqdn-egress
+sources:
+  - https://github.com/nirnx/fqdn-egress
+# Both are set by the release workflow from the tag.
+version: 0.0.0
+appVersion: "main"
+kubeVersion: ">=1.28.0-0"

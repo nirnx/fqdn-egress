@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+
+# toolchain: Go and clang, for compiling the eBPF programs and running the tests.
+#   docker build --target toolchain -t fqdn-egress-toolchain .
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5-trixie AS toolchain
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang-19 llvm-19 libbpf-dev iproute2 \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -s /usr/bin/clang-19 /usr/local/bin/clang \
+ && ln -s /usr/bin/llvm-strip-19 /usr/local/bin/llvm-strip
+ENV GOFLAGS=-buildvcs=false
+WORKDIR /src
+
+FROM toolchain AS build
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# The programs are compiled from bpf/ here, whatever object is checked in beside them.
+RUN go generate ./internal/datapath
+ARG TARGETOS TARGETARCH
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/fqdn-egress ./cmd/fqdn-egress
+
+# The agent runs as root with three capabilities and nothing else: no shell, no libc.
+FROM gcr.io/distroless/static-debian12:latest
+COPY --from=build /out/fqdn-egress /usr/local/bin/fqdn-egress
+ENTRYPOINT ["/usr/local/bin/fqdn-egress"]
+CMD ["agent"]

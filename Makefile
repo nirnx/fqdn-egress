@@ -1,0 +1,31 @@
+# Everything that needs clang or a Linux kernel runs in the toolchain image, so the same
+# commands work on a laptop and in CI.
+
+IMAGE     ?= ghcr.io/nirnx/fqdn-egress
+VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+TOOLCHAIN ?= fqdn-egress-toolchain
+RUN        = docker run --rm -v $(CURDIR):/src -v fqdn-egress-go:/go -w /src
+
+.PHONY: toolchain generate test lint image chart
+
+toolchain:
+	docker build --target toolchain -t $(TOOLCHAIN) .
+
+# Compile bpf/fqdn_egress.c into internal/datapath/fqdn_bpfel.{o,go}.
+generate: toolchain
+	$(RUN) $(TOOLCHAIN) go generate ./internal/datapath
+
+# The datapath tests load the programs into the kernel and run them on hand-made packets:
+# they need privileges and the host's BPF file system. Linux 6.6 or newer.
+test: toolchain
+	$(RUN) --privileged -v /sys/fs/bpf:/sys/fs/bpf $(TOOLCHAIN) go test -count=1 -race ./...
+
+lint: toolchain
+	$(RUN) $(TOOLCHAIN) sh -c 'test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; } && go vet ./...'
+	helm lint deploy/chart/fqdn-egress
+
+image:
+	docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) .
+
+chart:
+	helm package deploy/chart/fqdn-egress --destination dist
