@@ -36,6 +36,8 @@ type plane struct {
 	live     func(uint32) bool
 	// noAttach makes Attach fail, as when the kernel refuses a program.
 	noAttach error
+	// earlier are interfaces that carry the programs of an earlier run.
+	earlier map[int]bool
 }
 
 func newPlane() *plane {
@@ -67,6 +69,12 @@ func (p *plane) Claim(ifindex uint32, owner [16]byte) (bool, error) {
 	}
 	p.owners[ifindex] = owner
 	return purged, nil
+}
+
+func (p *plane) Carries(ifindex int) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.attached[ifindex] || p.earlier[ifindex], nil
 }
 
 func (p *plane) Owner(ifindex uint32) ([16]byte, bool, error) {
@@ -605,6 +613,18 @@ func TestSweepSparesAPodItCouldNotReconcile(t *testing.T) {
 		t.Errorf("purged %v, want what the pod had kept", f.plane.purged)
 	}
 
+	// It fails again: the pod shows as one the agent has not put right, with the reason.
+	f.wires.broken = errors.New("the host's interfaces cannot be listed")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error")
+	}
+	st, err := f.a.Status()
+	if err != nil || len(st.Failing) != 1 || st.Failing[0].Pod != "shop/web-1" || !strings.Contains(st.Failing[0].Error, "cannot be listed") {
+		t.Errorf("status: %+v %v, want the pod among the failing", st.Failing, err)
+	}
+	f.wires.broken = nil
+	f.reconcile(web)
+
 	// A pod that could not be reconciled and is gone has nothing to be spared for.
 	f.wires.broken = errors.New("again")
 	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
@@ -618,6 +638,101 @@ func TestSweepSparesAPodItCouldNotReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.want(11, false, 0)
+}
+
+// An agent that fails for a pod before it knows the pod's interface counts the pod among
+// those it has not put right, and what the maps name no pod for is not taken for nobody's
+// while that lasts: after an upgrade that replaced the maps there is no telling.
+func TestAFailureBeforeTheInterfaceIsKnown(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	// Programs of an earlier agent on two interfaces, and maps that say nothing of them.
+	f.plane.attached[11], f.plane.attached[12] = true, true
+	f.wires.broken = errors.New("the route to the pod's address leads over another interface")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error")
+	}
+	if f.a.Uncovered() != 1 {
+		t.Errorf("uncovered %d, want the pod the agent fails for", f.a.Uncovered())
+	}
+	select {
+	case e := <-f.events.Events:
+		if !strings.Contains(e, "Failed") {
+			t.Errorf("told %q, want Failed", e)
+		}
+	default:
+		t.Error("the pod was not told")
+	}
+	known := map[string]bool{"shop/web-1": true}
+	if err := f.a.Sweep(known); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := f.plane.has(11); !on {
+		t.Error("an interface that may be the failing pod's lost its programs")
+	}
+	// Once nothing fails, what no pod claims goes.
+	f.wires.broken = nil
+	f.wires.plug("shop/web-1", 11)
+	f.reconcile(web)
+	if err := f.a.Sweep(known); err != nil {
+		t.Fatal(err)
+	}
+	f.want(11, true, 2)
+	if on, _ := f.plane.has(12); on {
+		t.Error("an interface no pod claims kept its programs though nothing fails any more")
+	}
+	if f.a.Uncovered() != 0 {
+		t.Errorf("uncovered %d, want 0", f.a.Uncovered())
+	}
+}
+
+// Another pod under the name of one that had no interface starts its own count.
+func TestAnotherPodUnderTheNameOfALostOne(t *testing.T) {
+	f := setup(t)
+	f.a.lostAfter = time.Hour
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	first := pod("shop", "web-0", "u1", map[string]string{"app": "web"})
+	first.Status.PodIP = "10.1.2.3"
+	f.reconcile(first)
+	f.a.mu.Lock()
+	l := f.a.lost["shop/web-0"]
+	l.since = time.Now().Add(-2 * time.Hour)
+	f.a.lost["shop/web-0"] = l
+	f.a.mu.Unlock()
+	second := pod("shop", "web-0", "u2", map[string]string{"app": "web"})
+	second.Status.PodIP = "10.1.2.4"
+	f.reconcile(second)
+	st, err := f.a.Status()
+	if err != nil || len(st.WithoutInterface) != 1 || time.Since(st.WithoutInterface[0].Since) > time.Minute {
+		t.Errorf("status: %+v %v, want the second pod's own time", st.WithoutInterface, err)
+	}
+	select {
+	case e := <-f.events.Events:
+		t.Errorf("the second pod was told at once: %q", e)
+	default:
+	}
+}
+
+// A replacement of the programs that fails puts the earlier ones back: the pod carries
+// programs, and is not shown as one that has none.
+func TestAFailedReplacementLeavesTheEarlierPrograms(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-1", 11)
+	f.plane.earlier = map[int]bool{11: true}
+	f.plane.noAttach = errors.New("the verifier said no")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error though the programs could not be replaced")
+	}
+	st, err := f.a.Status()
+	if err != nil || len(st.Pods) != 1 || !st.Pods[0].Attached || len(st.Failing) != 1 {
+		t.Errorf("status: %+v failing %+v %v, want the pod with programs, and failing", st.Pods, st.Failing, err)
+	}
+	if f.a.Uncovered() != 0 {
+		t.Errorf("uncovered %d, want 0: the pod carries the earlier programs", f.a.Uncovered())
+	}
 }
 
 // A pod the programs could not be put on is on record, so that it is cleaned up after, and

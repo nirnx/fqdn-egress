@@ -597,12 +597,17 @@ struct vouch_arg {
 
 /* Gives a rule its slot of an address that is already known. Answers for one
  * pod can be read on several CPUs at once, so a slot is taken with a
- * compare-and-swap: two rules never end up in one. Verified once, on its own,
- * like fqdn_alive: it runs for every port of every address of an answer. */
+ * compare-and-swap: two rules never end up in one, and a slot that another
+ * answer for this same rule took in the meantime is this rule's too. (Two
+ * answers for one rule that disagree, at the instant another slot runs out,
+ * about which slot is free can still take one each. That costs the address a
+ * slot until one of the two runs out, and opens nothing.) Verified once, on
+ * its own, like fqdn_alive: it runs for every port of every address of an
+ * answer. */
 __attribute__((noinline)) int fqdn_vouch(struct allow_val *av, struct vouch_arg *a)
 {
 	__u64 least = ~0ULL;
-	__u32 i, old, victim = 0;
+	__u32 i, old, won, victim = 0;
 
 	if (!av || !a)
 		return 0;
@@ -617,16 +622,21 @@ __attribute__((noinline)) int fqdn_vouch(struct allow_val *av, struct vouch_arg 
 	/* A slot that is empty, has run out, or belongs to a rule that is gone. */
 	for (i = 0; i < SLOTS; i++) {
 		old = av->rule[i];
-		if (old && av->until[i] >= a->now && fqdn_alive(a->ifindex, old, a->port)) {
-			if (av->until[i] < least) {
-				least = av->until[i];
-				victim = i;
+		if (old != a->rule) {
+			if (old && av->until[i] >= a->now && fqdn_alive(a->ifindex, old, a->port)) {
+				if (av->until[i] < least) {
+					least = av->until[i];
+					victim = i;
+				}
+				continue;
 			}
-			continue;
+			won = __sync_val_compare_and_swap(&av->rule[i], old, a->rule);
+			if (won != old && won != a->rule)
+				continue;	/* another rule's answer took it this instant */
 		}
-		if (__sync_val_compare_and_swap(&av->rule[i], old, a->rule) != old)
-			continue;	/* another answer took it this instant */
-		av->until[i] = a->until;
+		/* Taken now, or by another answer for this rule since the look above. */
+		if (av->until[i] < a->until || old != a->rule)
+			av->until[i] = a->until;
 		return 0;
 	}
 	/* Every slot holds a rule that counts: the one that runs out first gives way. */

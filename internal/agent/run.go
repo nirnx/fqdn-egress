@@ -178,10 +178,30 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 	go func() {
 		defer close(r.done)
 		defer r.queue.ShutDown()
-		if !cache.WaitForCacheSync(ctx.Done(), podHandler.HasSynced) {
-			return
+		// The time the agent gives the API to be read counts from here, for the pods as
+		// for the policies: with neither, it does not even know whose rules it guards.
+		var limit <-chan time.Time
+		if cfg.StaleAfter > 0 {
+			t := time.NewTimer(cfg.StaleAfter)
+			defer t.Stop()
+			limit = t.C
 		}
-		if !r.waitForPolicies(policyHandler.HasSynced) {
+		expired := false
+		if !r.await(podHandler.HasSynced, limit) {
+			if ctx.Err() != nil {
+				return
+			}
+			expired = true
+			r.setAside("the pods of this node could not be read in time: what an earlier agent left is taken away, and no pod has rules until they can")
+			// With no pod known, everything an earlier agent left is nobody's.
+			if err := a.Sweep(map[string]bool{}); err != nil {
+				cfg.Log.Error("sweeping", "error", err)
+			}
+			if !r.await(podHandler.HasSynced, nil) {
+				return
+			}
+		}
+		if !r.waitForPolicies(policyHandler.HasSynced, limit, expired) {
 			return
 		}
 		// Once over everything before anything is swept: an interface that still carries an
@@ -226,43 +246,70 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 	return &Runner{r: r}, nil
 }
 
-// waitForPolicies waits until the policies have been read once. With StaleAfter set it
-// gives up after that long and goes on with none, so that what an earlier run left in force
-// does not outlive policies nobody can read by more than that. It returns false when the
-// agent is stopping.
-func (r *runner) waitForPolicies(synced func() bool) bool {
-	var limit <-chan time.Time
-	if r.cfg.StaleAfter > 0 {
-		t := time.NewTimer(r.cfg.StaleAfter)
-		defer t.Stop()
-		limit = t.C
-	}
+// await waits for an informer's first read, until limit fires (nil: for as long as it
+// takes) or the agent stops. The agent has not begun its rounds while it waits, and that
+// may be for ever: what says for how long the policies have been unreadable is kept here
+// meanwhile. It reports whether the read came.
+func (r *runner) await(synced func() bool, limit <-chan time.Time) bool {
 	look := time.NewTicker(100 * time.Millisecond)
 	defer look.Stop()
-wait:
 	for !synced() {
 		select {
 		case <-r.ctx.Done():
 			return false
 		case <-limit:
-			break wait
+			return false
 		case <-look.C:
-			// The agent has not begun its rounds yet, and this may take for ever: what
-			// says for how long the policies have been unreadable is kept here meanwhile.
 			r.reportStale(time.Now())
 		}
 	}
-	if synced() {
+	return true
+}
+
+// setAside makes the agent go on without policies, as it does when they cannot be read
+// for longer than it was told to trust the last it saw. It does nothing when synced, if
+// given, says they have been read after all: the last of them may arrive at any moment,
+// and what has arrived is not thrown away. It reports whether they were set aside.
+func (r *runner) setAside(why string, synced ...func() bool) bool {
+	r.polMu.Lock()
+	defer r.polMu.Unlock()
+	for _, s := range synced {
+		// Under polMu no event is being taken in: if they count as read, every one has been.
+		if s() {
+			return false
+		}
+	}
+	r.mu.Lock()
+	was := r.dropped
+	r.dropped = true
+	r.mu.Unlock()
+	if !was {
+		r.cfg.Log.Error(why, "after", r.cfg.StaleAfter.String())
+	}
+	r.a.ReplacePolicies(nil)
+	return true
+}
+
+// waitForPolicies waits until the policies have been read once. With StaleAfter set it
+// gives up when limit fires, or at once when it has fired already (expired), and goes on
+// with none, so that what an earlier run left in force does not outlive policies nobody can
+// read by more than that. It returns false when the agent is stopping.
+func (r *runner) waitForPolicies(synced func() bool, limit <-chan time.Time, expired bool) bool {
+	if expired {
+		closed := make(chan time.Time)
+		close(closed)
+		limit = closed
+	}
+	if synced() || r.await(synced, limit) {
 		r.checkPolicies()
 		return true
 	}
-	r.cfg.Log.Error("the FQDNEgressPolicy objects could not be read in time: no pod has rules until they can", "waited", r.cfg.StaleAfter.String())
-	r.polMu.Lock()
-	r.mu.Lock()
-	r.dropped = true
-	r.mu.Unlock()
-	r.a.ReplacePolicies(nil)
-	r.polMu.Unlock()
+	if r.ctx.Err() != nil {
+		return false
+	}
+	if !r.setAside("the FQDNEgressPolicy objects could not be read in time: no pod has rules until they can", synced) {
+		r.checkPolicies()
+	}
 	return true
 }
 

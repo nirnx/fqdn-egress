@@ -40,7 +40,7 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 		}),
 		uncovered: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "fqdn_egress_pods_uncovered",
-			Help: "Pods of this node that a policy selects and that do not carry the programs: their interface cannot be found though they have an address, or the rules or programs could not be put on it. Nothing is in force for such a pod.",
+			Help: "Pods of this node that a policy selects and that the agent has not put right: their interface cannot be found though they have an address, or finding it, the rules or the programs failed. Such a pod has what an earlier agent left it, which may be nothing.",
 		}),
 		entries: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "fqdn_egress_map_entries",

@@ -94,7 +94,7 @@ connections, and go on learning; only pods that start in that time wait for it.
 Pods on the host's network have no interface of their own and cannot be covered; the agent
 puts a warning event on such a pod if a policy selects it. It does the same for a pod that
 has an address and no interface the agent can find (`NoInterface`): nothing is in force
-for that pod either.
+for that pod either. A pod the agent fails for gets the event `Failed` with the reason.
 
 ## What it does and does not guarantee
 
@@ -132,7 +132,8 @@ name**. It does not look at TLS or HTTP.
   no CRD), the policies that were last read stay in force and pods keep their egress, as
   with other network agents. `fqdn_egress_policies_stale_seconds` says for how long that
   has been so. With `stalePoliciesAfter` set, no pod has rules after that long until the
-  policies can be read again.
+  policies can be read again; an agent that starts and can read neither pods nor policies
+  for that long takes away what the agent before it left.
 - IPv4 only.
 
 ## Requirements
@@ -215,14 +216,17 @@ in place. An agent that was given the wrong `vethPrefix` fails for every selecte
 has an address, and says which interface the pod's address is routed over. What an earlier
 agent left on the interface of a pod that cannot be reconciled stays as it was, programs
 and rules, until the pod can be reconciled or is gone: a failing agent takes nothing away
-from a pod that has a right to it, and changes to that pod's rules wait too.
+from a pod that has a right to it, and changes to that pod's rules wait too. While a pod
+fails, programs on interfaces the maps name no pod for are left alone as well (after an
+upgrade that replaced the maps there is no telling whose they are).
 
 Worth an alert: `fqdn_egress_policies{state="invalid"} > 0` (a policy that cannot be read
 is not in force; the policy also gets a warning event), `fqdn_egress_policies_stale_seconds
 > 0` for more than a few minutes (the agent cannot read the policies and goes by the last
 it saw), `fqdn_egress_pods_uncovered > 0` for more than a few minutes (a policy selects a
-pod that does not carry the programs: its interface cannot be found, or the programs could
-not be put on it; `status` names it), `fqdn_egress_reconciles_total{result="error"}` rising, the address or flow map
+pod the agent has not put right: its interface cannot be found, or finding it, the rules
+or the programs failed; `status` names the pod and the error),
+`fqdn_egress_reconciles_total{result="error"}` rising, the address or flow map
 near its capacity (a full map evicts its least recently used entry, which ends a
 connection), and a rising `dns_answers_truncated` or `dns_answers_unparsed` (lookups the
 programs could not learn from).

@@ -274,7 +274,7 @@ func (d *Datapath) Close() {
 	for _, p := range d.progs {
 		p.Close()
 	}
-	for _, m := range []*ebpf.Map{d.maps.FqdnNames, d.maps.FqdnAllowed, d.maps.FqdnFlows, d.maps.FqdnQueries,
+	for _, m := range []*ebpf.Map{d.maps.FqdnNames, d.maps.FqdnLive, d.maps.FqdnAllowed, d.maps.FqdnFlows, d.maps.FqdnQueries,
 		d.maps.FqdnResolvers, d.maps.FqdnDenied, d.maps.FqdnOwners, d.maps.FqdnCounters, d.maps.FqdnWork} {
 		if m != nil {
 			m.Close()
@@ -469,6 +469,24 @@ func (d *Datapath) attachments() (map[int]map[ebpf.AttachType][]ebpf.ProgramID, 
 		}
 	}
 	return out, nil
+}
+
+// Carries reports whether every hook of an interface has a program of this or an earlier
+// run: what a pod is left with when this run's could not be put there.
+func (d *Datapath) Carries(ifindex int) (bool, error) {
+	for _, attach := range hooks {
+		ids, err := d.ours(ifindex, attach)
+		if errors.Is(err, unix.ENODEV) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if len(ids) == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Attached lists the interfaces of the host that carry a program of this or an earlier run,
@@ -994,15 +1012,30 @@ func (d *Datapath) SetDenied(denied, exceptions []netip.Prefix) error {
 		return fmt.Errorf("%d denied ranges and exceptions: at most %d", len(want), MaxRanges)
 	}
 	// What is denied first, then what is no longer: in between, more is refused, not less.
+	// The map has room for two whole sets. It can hold more than one old set when an
+	// agent stopped in the middle of this; then the old ones go first after all, and what
+	// a program learns meanwhile that the ranges of now deny is removed further down.
+	obsolete := func() error {
+		_, err := deleteWhere(d.maps.FqdnDenied, func(k *fqdnCidrKey, _ *uint8) bool {
+			_, ok := want[*k]
+			return !ok
+		})
+		return err
+	}
+	cleared := false
 	for k, v := range want {
-		if err := d.maps.FqdnDenied.Put(&k, &v); err != nil {
-			return err
+		err := d.maps.FqdnDenied.Put(&k, &v)
+		if err != nil && !cleared && errors.Is(err, unix.ENOSPC) {
+			cleared = true
+			if err = obsolete(); err == nil {
+				err = d.maps.FqdnDenied.Put(&k, &v)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("writing a denied range: %w", err)
 		}
 	}
-	if _, err := deleteWhere(d.maps.FqdnDenied, func(k *fqdnCidrKey, _ *uint8) bool {
-		_, ok := want[*k]
-		return !ok
-	}); err != nil {
+	if err := obsolete(); err != nil {
 		return err
 	}
 	d.denied = want

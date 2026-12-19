@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/nirnx/fqdn-egress/internal/datapath"
 	"github.com/nirnx/fqdn-egress/internal/policy"
@@ -144,7 +147,7 @@ func TestStaleWhileWaitingForTheFirstRead(t *testing.T) {
 	r.ctx = ctx
 	r.failedSince = time.Now().Add(-90 * time.Second)
 	done := make(chan bool)
-	go func() { done <- r.waitForPolicies(func() bool { return false }) }()
+	go func() { done <- r.waitForPolicies(func() bool { return false }, nil, false) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for gauge(t, f.a.metrics, "fqdn_egress_policies_stale_seconds") < 90 {
 		if time.Now().After(deadline) {
@@ -155,6 +158,92 @@ func TestStaleWhileWaitingForTheFirstRead(t *testing.T) {
 	cancel()
 	if <-done {
 		t.Error("waiting went on to work though the agent was stopping")
+	}
+}
+
+// An agent that was told for how long to trust what was last read, and that can read
+// nothing of the API for that long from its start, takes away what the agent before it left.
+// When the API can be read, the pods get their rules.
+func TestStartWithoutAnAPI(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	// What the agent before left on the pod's interface.
+	before := setup(t)
+	before.a.SetPolicy(policyObject(t, webPolicy))
+	rules, _ := before.a.rulesFor(web)
+	f.plane.attached[11] = true
+	f.plane.owners[11] = ownerOf(web.UID)
+	f.plane.names[11] = rules
+
+	var away atomic.Bool
+	away.Store(true)
+	gone := func(clienttesting.Action) (bool, runtime.Object, error) {
+		if away.Load() {
+			return true, nil, errors.New("the API server is away")
+		}
+		return false, nil, nil
+	}
+	kube := kubefake.NewSimpleClientset(web)
+	kube.PrependReactor("list", "pods", gone)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{policy.GVR: "FQDNEgressPolicyList"}, policyObject(t, webPolicy))
+	dyn.PrependReactor("list", "fqdnegresspolicies", gone)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: 50 * time.Millisecond, StaleAfter: 300 * time.Millisecond,
+		Kube: kube, Dynamic: dyn, Log: quiet()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.Wait() })
+	eventually := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("never happened: %s", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if on, names := f.plane.has(11); !on || names != 2 {
+		t.Fatal("what the agent before left was taken away before the time was up")
+	}
+	eventually("what the agent before left is taken away", func() bool {
+		on, names := f.plane.has(11)
+		return !on && names == 0
+	})
+	if r.Ready() {
+		t.Error("ready without having read the API")
+	}
+	away.Store(false)
+	eventually("the pod has its rules and programs again", func() bool {
+		on, names := f.plane.has(11)
+		return on && names == 2 && r.Ready()
+	})
+}
+
+// The policies are read between the moment the agent gives up waiting and the moment it
+// would set them aside: they are not thrown away.
+func TestGivingUpJustAsThePoliciesArrive(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	r := &runner{a: f.a, cfg: RunConfig{Log: quiet(), StaleAfter: time.Millisecond}, ctx: context.Background()}
+	asked := 0
+	// Not read when the wait begins and when it ends, read when the agent looks once more.
+	synced := func() bool { asked++; return asked > 2 }
+	limit := make(chan time.Time)
+	close(limit)
+	if !r.waitForPolicies(synced, limit, false) {
+		t.Fatal("the agent did not go on")
+	}
+	if r.dropped || f.policyCount() != 1 {
+		t.Errorf("set aside %v with %d policies in force, want the one that had been read", r.dropped, f.policyCount())
+	}
+	// And when they really have not been read, they are set aside.
+	if !r.waitForPolicies(func() bool { return false }, limit, false) || !r.dropped || f.policyCount() != 0 {
+		t.Errorf("set aside %v with %d policies in force, want none", r.dropped, f.policyCount())
 	}
 }
 

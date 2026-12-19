@@ -320,6 +320,11 @@ func runStatus(args []string) error {
 				return fmt.Errorf("a policy selects %s, but the agent has found no interface for it since %s: nothing is in force for it", p.Pod, p.Since.Format(time.RFC3339))
 			}
 		}
+		for _, p := range st.Failing {
+			if p.Pod == *pod {
+				return fmt.Errorf("the agent fails for %s since %s: %s", p.Pod, p.Since.Format(time.RFC3339), p.Error)
+			}
+		}
 		return fmt.Errorf("the agent has no programs on a pod %s", *pod)
 	}
 	fmt.Fprintln(w, "POD\tINTERFACE\tPROGRAMS\tNAMES\tADDRESSES\tFLOWS")
@@ -328,6 +333,12 @@ func runStatus(args []string) error {
 	}
 	for _, p := range st.WithoutInterface {
 		fmt.Fprintf(w, "%s\t%s\t%s\t-\t-\t-\n", p.Pod, "NOT FOUND", programs(false))
+	}
+	if len(st.Failing) > 0 {
+		fmt.Fprintln(w, "\nFAILING\tSINCE\tERROR")
+		for _, p := range st.Failing {
+			fmt.Fprintf(w, "%s\t%s\t%s\n", p.Pod, p.Since.Format(time.RFC3339), p.Error)
+		}
 	}
 	// The rows above are read now; these totals are of the last sweep, so they trail a little.
 	fmt.Fprintf(w, "\nMAPS AT THE LAST SWEEP\tnames %d\taddresses %d\tflows %d\n\n", st.Usage.Names, st.Usage.Addresses, st.Usage.Flows)

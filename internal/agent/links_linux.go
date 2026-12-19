@@ -37,17 +37,34 @@ func (h *HostLinks) Expected(namespace, name string) string {
 	return h.Prefix + hex.EncodeToString(sum[:])[:11]
 }
 
+// named reports a name of the shape Expected gives: the prefix and eleven hex digits. A
+// prefix that is only the beginning of the CNI's ("en" for "eni") does not pass for it.
+func (h *HostLinks) named(name string) bool {
+	rest, ok := strings.CutPrefix(name, h.Prefix)
+	if !ok || len(rest) != 11 {
+		return false
+	}
+	for _, c := range rest {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *HostLinks) Find(namespace, name string, ip netip.Addr) (Link, bool, error) {
 	want := h.Expected(namespace, name)
 	l, err := netlink.LinkByName(want)
 	var missing netlink.LinkNotFoundError
 	if errors.As(err, &missing) {
 		// A pod that has an address has an interface, and the host a route to the address
-		// over it. A route over an interface that is not named with the prefix says this
-		// agent looks for names the CNI does not give: an error, not something to wait for.
+		// over it. A route over an interface that is not named the way this agent names
+		// them says it looks for names the CNI does not give: an error, not something to
+		// wait for. (Over an interface that is named that way, the address is another
+		// pod's by now, and this pod's sandbox is being made again.)
 		if ip.IsValid() {
 			if routed, ok, rerr := routeTo(ip); rerr == nil && ok {
-				if other, lerr := netlink.LinkByIndex(routed); lerr == nil && !strings.HasPrefix(other.Attrs().Name, h.Prefix) {
+				if other, lerr := netlink.LinkByIndex(routed); lerr == nil && !h.named(other.Attrs().Name) {
 					return Link{}, false, fmt.Errorf("the route to the pod's address %s leads over %s, while the agent looks for %s: is -veth-prefix (%q) the VPC CNI's AWS_VPC_K8S_CNI_VETHPREFIX?",
 						ip, other.Attrs().Name, want, h.Prefix)
 				}

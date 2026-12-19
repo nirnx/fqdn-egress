@@ -84,10 +84,12 @@ func TestFind(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := netip.MustParseAddr("198.51.100.78")
-	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: lo.Attrs().Index, Scope: netlink.SCOPE_LINK,
-		Dst: &net.IPNet{IP: net.IP(other.AsSlice()), Mask: net.CIDRMask(32, 32)}}); err != nil {
+	elsewhere := &netlink.Route{LinkIndex: lo.Attrs().Index, Scope: netlink.SCOPE_LINK,
+		Dst: &net.IPNet{IP: net.IP(other.AsSlice()), Mask: net.CIDRMask(32, 32)}}
+	if err := netlink.RouteAdd(elsewhere); err != nil {
 		lacking(t, "cannot add a route: %v", err)
 	}
+	t.Cleanup(func() { netlink.RouteDel(elsewhere) })
 	if _, ok, err := h.Find(namespace, pod, other); ok || err != nil {
 		t.Errorf("a name whose pod's address is routed elsewhere: %v %v", ok, err)
 	}
@@ -98,5 +100,21 @@ func TestFind(t *testing.T) {
 	// was told the wrong prefix, and waiting would not end.
 	if _, ok, err := h.Find(namespace, "another", other); ok || err == nil {
 		t.Errorf("a pod whose address is routed over an interface of another prefix: %v %v, want an error", ok, err)
+	}
+}
+
+// A prefix that is only the beginning of the CNI's does not pass for it.
+func TestInterfaceNames(t *testing.T) {
+	for prefix, names := range map[string]map[string]bool{
+		"eni": {"enie49c350bad5": true, "eni32b6f2990db": true, "enie49c350bad": false, "enie49c350bad5a": false, "enig49c350bad5": false, "vlane49c350bad5": false},
+		"en":  {"enie49c350bad5": false, "ene49c350bad5": true},
+		"xyz": {"enie49c350bad5": false},
+	} {
+		h := &HostLinks{Prefix: prefix}
+		for name, want := range names {
+			if got := h.named(name); got != want {
+				t.Errorf("prefix %q, interface %q: %v, want %v", prefix, name, got, want)
+			}
+		}
 	}
 }

@@ -32,6 +32,7 @@ vethPrefix: eni
 # other network agents do: pods keep what they had. With a time, no pod has rules after it
 # until the policies can be read again: nothing stays allowed on the word of policies that
 # may be gone, at the price of every covered pod losing its egress in a long API outage.
+# An agent that starts counts from its start, and needs the pods as well as the policies.
 stalePoliciesAfter: 0s
 
 # The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.

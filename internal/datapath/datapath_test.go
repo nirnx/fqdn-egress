@@ -746,6 +746,9 @@ func TestAttach(t *testing.T) {
 	if present, _ := state(h.d); present {
 		t.Fatal("attached before Attach")
 	}
+	if on, err := h.d.Carries(link.Index); err != nil || on {
+		t.Fatalf("carries programs before Attach: %v %v", on, err)
+	}
 	for i := 0; i < 2; i++ { // twice: the second time changes nothing
 		if err := h.d.Attach(link.Index); err != nil {
 			t.Fatal(err)
@@ -766,6 +769,10 @@ func TestAttach(t *testing.T) {
 	}
 	if present, current := state(second); !present || current {
 		t.Fatalf("the second run sees: present %v, current %v", present, current)
+	}
+	// The first run's programs are programs all the same.
+	if on, err := second.Carries(link.Index); err != nil || !on {
+		t.Fatalf("the second run does not see the first run's programs on the interface: %v %v", on, err)
 	}
 	if err := second.Attach(link.Index); err != nil {
 		t.Fatal(err)
@@ -1378,5 +1385,48 @@ func TestManyDeniedRanges(t *testing.T) {
 	}
 	if !h.connects(h.if1, out, 443) || !h.connects(h.if1, excepted, 443) {
 		t.Error("an address outside the denied ranges, or in an exception, was not learned")
+	}
+}
+
+// An agent that stopped in the middle of replacing the ranges, more than once, leaves more
+// in the map than one old set. The next one still gets its ranges in.
+func TestDeniedRangesAfterInterruptedReplacements(t *testing.T) {
+	h := load(t, nil)
+	ranges := func(first byte, n int) []netip.Prefix {
+		var out []netip.Prefix
+		for i := 0; i < n; i++ {
+			out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{first, byte(i), 0, 0}), 16))
+		}
+		return out
+	}
+	if err := h.d.SetDenied(ranges(20, MaxRanges), nil); err != nil {
+		t.Fatal(err)
+	}
+	// What two interrupted replacements left behind: the map is nearly full of ranges
+	// that are in nobody's configuration any more.
+	one := uint8(1)
+	for _, p := range append(ranges(30, 100), ranges(40, 20)...) {
+		k := fqdnCidrKey{Prefixlen: uint32(p.Bits()), Addr: be32(p.Addr())}
+		if err := h.d.maps.FqdnDenied.Put(&k, &one); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.d.SetDenied(ranges(50, MaxRanges), nil); err != nil {
+		t.Fatalf("a full set of ranges after interrupted replacements: %v", err)
+	}
+	var (
+		k    fqdnCidrKey
+		v    uint8
+		left int
+	)
+	it := h.d.maps.FqdnDenied.Iterate()
+	for it.Next(&k, &v) {
+		left++
+		if a := addrOf(k.Addr).As4(); a[0] != 50 {
+			t.Errorf("a range that is not of the last set is still there: %s/%d", addrOf(k.Addr), k.Prefixlen)
+		}
+	}
+	if err := it.Err(); err != nil || left != MaxRanges {
+		t.Errorf("%d ranges in the map (%v), want the last set's %d", left, err, MaxRanges)
 	}
 }
