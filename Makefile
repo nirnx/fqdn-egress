@@ -16,9 +16,10 @@ generate: toolchain
 	$(RUN) $(TOOLCHAIN) go generate ./internal/datapath
 
 # The datapath tests load the programs into the kernel and run them on hand-made packets:
-# they need privileges and the host's BPF file system. Linux 6.6 or newer.
+# they need privileges and the host's BPF file system. Linux 6.6 or newer. Here they have
+# all of that, so a test that would skip for the lack of it fails instead.
 test: toolchain
-	$(RUN) --privileged -v /sys/fs/bpf:/sys/fs/bpf $(TOOLCHAIN) go test -count=1 -race ./...
+	$(RUN) --privileged -v /sys/fs/bpf:/sys/fs/bpf -e FQDN_EGRESS_KERNEL_TESTS=required $(TOOLCHAIN) go test -count=1 -race ./...
 
 lint: toolchain
 	$(RUN) $(TOOLCHAIN) sh -c 'test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; } && go vet ./...'

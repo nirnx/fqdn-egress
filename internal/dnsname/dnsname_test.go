@@ -81,3 +81,21 @@ func TestCovers(t *testing.T) {
 		t.Error("an exact name covers nothing")
 	}
 }
+
+func TestLabelCount(t *testing.T) {
+	name := func(labels int) string { return strings.Repeat("a.", labels-1) + "b" }
+	for _, c := range []struct {
+		in string
+		ok bool
+	}{
+		{name(MaxLabels), true},
+		{name(MaxLabels + 1), false},
+		// A wildcard stands for at least one label more than its suffix has.
+		{"*." + name(MaxLabels-1), true},
+		{"*." + name(MaxLabels), false},
+	} {
+		if _, err := Parse(c.in); (err == nil) != c.ok {
+			t.Errorf("%s: err = %v, want ok = %v", c.in, err, c.ok)
+		}
+	}
+}

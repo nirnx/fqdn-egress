@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -141,12 +142,20 @@ func Compile(policies []*Policy, podLabels map[string]string) (rules Rules, prob
 	rules = make(Rules, len(sets))
 	for pat := range sets {
 		merged := map[uint16]struct{}{}
-		for other, ports := range sets {
-			if other == pat || other.Covers(pat.Name) {
-				for port := range ports {
-					merged[port] = struct{}{}
-				}
+		for port := range sets[pat] {
+			merged[port] = struct{}{}
+		}
+		// The wildcards that cover the same names are the ones on the name's parents: a
+		// handful of lookups, however many names the policies hold.
+		for rest := pat.Name; ; {
+			_, parent, ok := strings.Cut(rest, ".")
+			if !ok {
+				break
 			}
+			for port := range sets[dnsname.Pattern{Name: parent, Wildcard: true}] {
+				merged[port] = struct{}{}
+			}
+			rest = parent
 		}
 		ports := make([]uint16, 0, len(merged))
 		for port := range merged {

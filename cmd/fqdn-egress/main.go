@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -107,7 +108,8 @@ func runAgent(args []string) error {
 		listen     = fs.String("listen", ":9647", "where /metrics, /healthz, /readyz and /status are served")
 		logLevel   = fs.String("log-level", "info", "debug, info, warn or error")
 		resync     = fs.Duration("resync", 30*time.Second, "how often every pod is gone over again and the maps are swept")
-		vethPrefix = fs.String("veth-prefix", "eni", "the AWS VPC CNI's prefix of pods' host interfaces, to find one by its name before the pod has an address; empty: only by the host's route to the pod's address")
+		vethPrefix = fs.String("veth-prefix", "eni", "the AWS VPC CNI's prefix of pods' host interfaces (its AWS_VPC_K8S_CNI_VETHPREFIX)")
+		staleAfter = fs.Duration("stale-policies-after", 0, "for how long the policies that were last read stay in force while the API cannot be asked for them; after that no pod has rules until it can (0: for as long as it takes)")
 		resolvConf = fs.String("resolv-conf", "/etc/resolv.conf", "where the resolvers are read from when -resolver is not given")
 		resolvers  list
 		denied     list
@@ -136,6 +138,28 @@ func runAgent(args []string) error {
 	}
 	if *nodeName == "" {
 		return errors.New("-node-name or $NODE_NAME must name this node")
+	}
+	if *vethPrefix == "" {
+		return errors.New("-veth-prefix must not be empty: pods' interfaces are found by their names")
+	}
+	// Before anything that is pinned is touched: a negative time would reach the programs
+	// as a very long one.
+	for name, d := range map[string]time.Duration{
+		"-resync": *resync, "-flow-idle": opts.FlowIdle, "-flow-linger": opts.FlowLinger,
+		"-min-hold": opts.MinHold, "-max-hold": opts.MaxHold, "-query-wait": opts.QueryWait,
+	} {
+		if d < time.Second || d > 30*24*time.Hour {
+			return fmt.Errorf("%s is %s: it must be between a second and 30 days", name, d)
+		}
+	}
+	if opts.MinHold > opts.MaxHold {
+		return fmt.Errorf("-min-hold (%s) is more than -max-hold (%s)", opts.MinHold, opts.MaxHold)
+	}
+	if *staleAfter < 0 {
+		return fmt.Errorf("-stale-policies-after is %s: it cannot be negative", *staleAfter)
+	}
+	if *maxNames < 1 || *maxAddresses < 1 || *maxFlows < 1 || *maxNames > 1<<24 || *maxAddresses > 1<<24 || *maxFlows > 1<<24 {
+		return errors.New("-max-names, -max-addresses and -max-flows must each be between 1 and 16777216")
 	}
 	trusted, err := agent.ParseAddrs(resolvers)
 	if err != nil {
@@ -178,7 +202,7 @@ func runAgent(args []string) error {
 	}
 	defer dp.Close()
 	if dp.Reset {
-		log.Warn("the maps of an earlier version did not fit and were replaced: connections that were open through it end when their pods are gone over")
+		log.Warn("the maps of an earlier version did not fit, or were left half replaced, and are new: connections that were open through the old ones end when their pods are gone over")
 	}
 	if err := dp.SetResolvers(trusted); err != nil {
 		return fmt.Errorf("setting the resolvers: %w", err)
@@ -202,7 +226,7 @@ func runAgent(args []string) error {
 	a := agent.New(log, dp, links, recorder, metrics)
 	metrics.CountEvents(a)
 	runner, err := agent.Start(ctx, a, agent.RunConfig{
-		NodeName: *nodeName, Resync: *resync, Kube: kube, Dynamic: dyn, Watcher: links, Log: log,
+		NodeName: *nodeName, Resync: *resync, StaleAfter: *staleAfter, Kube: kube, Dynamic: dyn, Watcher: links, Log: log,
 	})
 	if err != nil {
 		return err
@@ -210,6 +234,10 @@ func runAgent(args []string) error {
 	// The programs stay on the interfaces and their maps stay pinned when the agent stops:
 	// pods keep what they have until the next agent takes over. `cleanup` is what removes them.
 	err = agent.Serve(ctx, *listen, a, metrics, runner, *resync, log)
+	// Whatever made the server stop, nothing may still be working on the maps when they
+	// are closed.
+	stop()
+	runner.Wait()
 	log.Info("stopping; the programs stay in place")
 	return err
 }
@@ -293,7 +321,8 @@ func runStatus(args []string) error {
 	for _, p := range st.Pods {
 		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\n", p.Pod, p.Interface, len(p.Rules), len(p.Addresses), p.Flows)
 	}
-	fmt.Fprintf(w, "\nMAPS\tnames %d\taddresses %d\tflows %d\n\n", st.Usage.Names, st.Usage.Addresses, st.Usage.Flows)
+	// The rows above are read now; these totals are of the last sweep, so they trail a little.
+	fmt.Fprintf(w, "\nMAPS AT THE LAST SWEEP\tnames %d\taddresses %d\tflows %d\n\n", st.Usage.Names, st.Usage.Addresses, st.Usage.Flows)
 	for _, name := range datapath.CounterNames {
 		fmt.Fprintf(w, "%s\t%d\n", name, st.Counters[name])
 	}
@@ -304,31 +333,56 @@ func runCleanup(args []string) error {
 	fs := flag.NewFlagSet("fqdn-egress cleanup", flag.ContinueOnError)
 	pinPath := fs.String("bpffs", defaultPinPath, "the directory the agent keeps its maps in")
 	wait := fs.Bool("wait", false, "stay running afterwards, for a DaemonSet that cleans every node")
+	listen := fs.String("listen", "", "with -wait: where /readyz says when this node is clean, and /healthz that the command runs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	// A DaemonSet's pod is ready when its node is clean and not before, so that a rollout
+	// that has finished means every node is.
+	var clean atomic.Bool
+	if *wait && *listen != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+		mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+			if !clean.Load() {
+				http.Error(w, "still cleaning up", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintln(w, "ok")
+		})
+		ln, err := net.Listen("tcp", *listen)
+		if err != nil {
+			return err
+		}
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go func() { _ = srv.Serve(ln) }()
+		defer srv.Close()
+	}
+
 	if _, err := os.Stat(*pinPath); errors.Is(err, os.ErrNotExist) {
 		fmt.Println("nothing to clean up:", *pinPath, "does not exist")
 	} else {
 		dp, err := datapath.Open(*pinPath)
 		if err != nil {
-			// What is there is not a whole set of maps, as after a start that failed
-			// halfway. Programs can only be found through their pins, which Remove uses.
-			return fmt.Errorf("%s is not what an agent leaves behind (%w): delete it by hand once no interface carries the programs", *pinPath, err)
+			return fmt.Errorf("%s cannot be opened (%w): delete it by hand once no interface carries the programs", *pinPath, err)
 		}
 		attached, err := dp.Attached()
 		if err != nil {
+			dp.Close()
 			return err
 		}
 		if err := dp.Remove(); err != nil {
+			dp.Close()
 			return err
 		}
 		dp.Close()
 		fmt.Printf("took the programs off %d interfaces and deleted %s\n", len(attached), *pinPath)
 	}
+	clean.Store(true)
 	if *wait {
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-		defer stop()
 		<-ctx.Done()
 	}
 	return nil

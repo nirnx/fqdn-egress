@@ -1,11 +1,14 @@
 package policy
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/yaml"
 
 	"github.com/nirnx/fqdn-egress/internal/dnsname"
@@ -135,5 +138,59 @@ func TestCompileTooManyPorts(t *testing.T) {
 	got, problems := Compile([]*Policy{p}, nil)
 	if len(problems) != 1 || !reflect.DeepEqual(got[pattern(t, "a.example.com")], []uint16{1, 2, 3, 4, 5, 6, 7, 8}) {
 		t.Errorf("Compile = %v, %v", got, problems)
+	}
+}
+
+func TestWildcardsAbove(t *testing.T) {
+	sel := labels.Everything()
+	pat := func(s string) dnsname.Pattern {
+		p, err := dnsname.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := &Policy{Selector: sel, Rules: []Rule{
+		{Patterns: []dnsname.Pattern{pat("a.b.example.com")}, Ports: []uint16{1}},
+		{Patterns: []dnsname.Pattern{pat("*.b.example.com")}, Ports: []uint16{2}},
+		{Patterns: []dnsname.Pattern{pat("*.example.com")}, Ports: []uint16{3}},
+		{Patterns: []dnsname.Pattern{pat("*.example.org")}, Ports: []uint16{4}},
+		{Patterns: []dnsname.Pattern{pat("b.example.com")}, Ports: []uint16{5}},
+	}}
+	rules, problems := Compile([]*Policy{p}, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	for name, want := range map[string]string{
+		"a.b.example.com": "[1 2 3]", // its own, and both wildcards above it
+		"*.b.example.com": "[2 3]",   // what it covers, *.example.com covers too
+		"*.example.com":   "[3]",
+		"*.example.org":   "[4]",
+		"b.example.com":   "[3 5]", // covered by *.example.com, not by *.b.example.com
+	} {
+		if got := fmt.Sprint(rules[pat(name)]); got != want {
+			t.Errorf("%s: ports %s, want %s", name, got, want)
+		}
+	}
+}
+
+// As many names as the CRD admits in one policy are compiled in a time nobody notices.
+func TestManyNames(t *testing.T) {
+	var r Rule
+	for i := 0; i < 16384; i++ {
+		p, err := dnsname.Parse(fmt.Sprintf("host-%d.zone-%d.example.com", i, i%64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Patterns = append(r.Patterns, p)
+	}
+	r.Ports = []uint16{443}
+	start := time.Now()
+	rules, _ := Compile([]*Policy{{Selector: labels.Everything(), Rules: []Rule{r}}}, nil)
+	if len(rules) != 16384 {
+		t.Fatalf("%d rules", len(rules))
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("compiling took %s", took)
 	}
 }

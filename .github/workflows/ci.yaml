@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    # A release is vMAJOR.MINOR.PATCH, or that with a pre-release part. Build metadata
+    # ("+...") is left out: an image tag cannot carry it.
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-[0-9A-Za-z.-]+"
   pull_request:
 
 permissions:
@@ -32,7 +36,8 @@ jobs:
       - name: Lint
         run: make lint
 
-      # Loads the programs into the runner's kernel and runs them on hand-made packets.
+      # Loads the programs into the runner's kernel and runs them on hand-made packets. A
+      # runner that cannot do that fails the job: `make test` does not let those tests skip.
       - name: Test
         run: make test
 

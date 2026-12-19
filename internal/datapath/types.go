@@ -58,6 +58,7 @@ var CounterNames = []string{
 	"dns_answers_unparsed",
 	"dns_answers_hairpin",
 	"spoofed_packets_dropped",
+	"dns_records_unrelated",
 }
 
 // Usage is what the maps hold after a collection.

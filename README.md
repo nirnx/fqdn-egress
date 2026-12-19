@@ -1,7 +1,12 @@
 # fqdn-egress
 
-Egress by DNS name for Kubernetes pods, on clusters whose network policy engine only knows
-addresses.
+Egress by DNS name for Kubernetes pods on Amazon EKS, beside the AWS VPC CNI's network
+policy agent.
+
+> **Works only with the AWS VPC CNI and its network policy agent** (EKS standard nodes, or
+> any cluster that runs that CNI). It relies on how that agent enforces NetworkPolicies. On
+> Calico, Cilium, Antrea and other engines it has no effect or must not be used:
+> see [Requirements](#requirements).
 
 A `NetworkPolicy` allows egress to address ranges. Services such as S3, GitHub or Google's
 APIs answer every DNS lookup with different addresses, so a controller that resolves names
@@ -30,8 +35,8 @@ spec:
         - port: 443
 ```
 
-It was written for Amazon EKS with the AWS VPC CNI and its network policy agent, where
-policies by DNS name exist only on Auto Mode nodes.
+On EKS, policies by DNS name exist only on Auto Mode nodes; this brings them to standard
+nodes.
 
 ## How it works
 
@@ -40,8 +45,9 @@ two small eBPF programs to the host's end of the pod's veth pair, through `tcx`.
 
 1. The pod asks the cluster's resolver for a name. The first program notes the query.
 2. The answer comes back. The second program reads it before the pod has it: if the
-   question is a name of the pod's policy, the A records become addresses this pod may
-   connect to, on the ports the policy gives, for as long as the record's TTL says.
+   question is a name of the pod's policy, the A records of that name, and of the aliases
+   (CNAME) that lead from it, become addresses this pod may connect to, on the ports the
+   policy gives, for as long as the record's TTL says.
 3. The pod connects. The first program finds the address and passes the packet, and
    remembers the connection so that its replies are passed too.
 
@@ -68,11 +74,19 @@ connections, and go on learning; only pods that start in that time wait for it.
   Policies add up.
 - A name allows that name. A wildcard `*.example.com` allows every name below
   `example.com`, at any depth, and not `example.com` itself. Both need at least two labels.
-- Only TCP. A name can have eight ports for one pod.
+  A name has at most 62 characters and 16 labels; a longer one can only be covered by a
+  wildcard, and a lookup of a name with more than 16 labels by none.
+- Only TCP, and only connections the pod opens. A name can have eight ports for one pod.
 - The pod must be allowed to reach the cluster's DNS by its NetworkPolicies, as before.
 - A name or port that leaves a pod's rules takes along the addresses learned for it and
   cuts the connections opened through it, within about a second. Connections through the
-  pod's other names go on.
+  pod's other names go on. Should the agent fail or stop in the middle of that, its next
+  sweep (every `resync`, 30 seconds) removes every address and connection that the rules
+  of then do not account for.
+- An address that several of the pod's names resolve to stays for as long as one of them
+  vouches for it. A connection goes by one name: when that name leaves the rules the
+  connection is cut even if another name shares the address, and the client's next
+  connection goes through.
 
 Pods on the host's network have no interface of their own and cannot be covered; the agent
 puts a warning event on such a pod if a policy selects it.
@@ -85,10 +99,16 @@ name**. It does not look at TLS or HTTP.
 - Another site behind the same address and port (a shared CDN or load balancer address) is
   reachable too, for as long as the address is held. If the name itself has to be
   enforced, use a proxy that checks SNI or `CONNECT`.
-- An answer is believed only when it comes from a trusted resolver (by default the
-  cluster's), answers a query this pod sent from that port with that id, and arrived over
-  UDP. Truncated answers, DNS over TCP, DNS over HTTPS and other resolvers teach nothing,
-  so those connections are not passed.
+- An answer is believed only when it comes from the trusted resolver (by default the
+  cluster's) that this pod's query went to, repeats that query's port, id and question,
+  and is one whole UDP datagram. Truncated or fragmented answers, DNS over TCP, DNS over
+  HTTPS and other resolvers teach nothing, so those connections are not passed.
+- An answer is read whole or not at all, and only the records that belong to the question
+  count: the name asked for and the aliases that lead from it, in the order resolvers
+  write them. A record of any other name is ignored, as glibc's resolver ignores it
+  (`dns_records_unrelated`). A resolver that rewrites questions and answers with other
+  names than it was asked about teaches nothing either. Of one answer the first 32 records
+  are read and a chain of seven aliases is followed.
 - Addresses in private, link-local and other non-public ranges are never learned
   (`deniedCIDRs`), so a name that resolves into the cluster or the VPC cannot get a pod
   past the NetworkPolicies that govern them. Exceptions can be listed (`allowedCIDRs`).
@@ -103,22 +123,38 @@ name**. It does not look at TLS or HTTP.
   held at least `hold.min` (two minutes by default) after the last answer that held them.
 - A connection that is silent for `flows.idle` (15 minutes) is forgotten, like a
   connection-tracking entry.
+- While the API server cannot be asked for the policies (no API server, no permission,
+  no CRD), the policies that were last read stay in force and pods keep their egress, as
+  with other network agents. `fqdn_egress_policies_stale_seconds` says for how long that
+  has been so. With `stalePoliciesAfter` set, no pod has rules after that long until the
+  policies can be read again.
 - IPv4 only.
 
 ## Requirements
 
 - Linux 6.6 or newer on the nodes (`tcx`), with a BPF file system at `/sys/fs/bpf`.
 - A CNI that gives every pod a veth pair with one end on the host, and a policy engine
-  that sits behind `tcx` on that interface: classic `tc` filters, as the AWS VPC CNI's
-  network policy agent uses, or nothing at all. A CNI that enforces policy with its own
-  `tcx` or XDP programs, or inside the pod's namespace, is out of scope.
-- The agent finds a pod's interface by the name the AWS VPC CNI gives it (known before the
-  pod has an address), or else by the host's route to the pod's address.
+  that enforces with classic `tc` filters on that interface and nowhere else. That is what
+  the AWS VPC CNI's network policy agent does, and in practice it is the engine this is
+  for.
+- It does nothing useful elsewhere. An engine that enforces further along the host's path,
+  in netfilter (Calico's default mode, kube-router, kube-network-policies) or in Open
+  vSwitch (Antrea), still judges a packet after these programs have passed it, so a
+  default-deny there stays a deny. An engine that does
+  its routing, address translation or connection tracking in its own `tc`, `tcx` or XDP
+  programs (Cilium, Calico's eBPF mode) must not be bypassed at all; those have policies by
+  DNS name of their own.
+- The agent finds a pod's interface the way the AWS VPC CNI makes it: by its name
+  (`vethPrefix` and a hash of the pod's namespace and name, known before the pod has an
+  address) and, once the pod has an address, by the host's route to that address in the
+  main routing table, which has to lead over the same interface. A pod whose interface is
+  made any other way is not covered: pods with their own security group (branch network
+  interfaces) are such pods.
 
 Tested on Amazon EKS 1.37 with Bottlerocket nodes (kernel 6.18), the VPC CNI's network
 policy agent 1.5 in strict mode and a default-deny NetworkPolicy in every namespace. Not
-tested: security groups for pods, IPv6 clusters, NodeLocal DNSCache (set `resolvers` to
-the cache's address), other CNIs.
+tested: IPv6 clusters, NodeLocal DNSCache (set `resolvers` to the cache's address), other
+CNIs.
 
 Check after every upgrade of the CNI that its policy engine still attaches classic `tc`
 filters: `tc filter show dev <pod interface> ingress` on a node.
@@ -142,11 +178,12 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 | `resolvers` | the cluster's DNS | Addresses whose answers are believed |
 | `deniedCIDRs` | every non-public range | Ranges no answer can open |
 | `allowedCIDRs` | none | Exceptions inside them, such as VPC endpoint subnets |
-| `vethPrefix` | `eni` | The VPC CNI's interface prefix; empty to find interfaces by route only |
+| `vethPrefix` | `eni` | The VPC CNI's interface prefix (`AWS_VPC_K8S_CNI_VETHPREFIX`) |
 | `hold.min` | `2m` | How long an address stays after its last answer, at least |
 | `flows.idle` | `15m` | How long a silent connection is remembered |
+| `stalePoliciesAfter` | `0s` (never) | How long policies that can no longer be read stay in force |
 | `limits.*` | 16384 names, 65536 addresses, 65536 flows | Per node. Changing one replaces the maps: open connections end |
-| `port` | `9647` | Metrics, probes and status, on the node's addresses |
+| `port` | `9647` | Metrics and probes on the node's addresses; status for the node itself |
 
 ## Operate
 
@@ -156,16 +193,27 @@ kubectl -n kube-system exec <agent pod> -- fqdn-egress status
 kubectl -n kube-system exec <agent pod> -- fqdn-egress status -pod <namespace>/<name>
 ```
 
+`status` asks the agent on the node's loopback address: the page names every covered pod
+with its rules and addresses, and the agent's port is on the host's network, so it is
+answered for the node itself and nobody else.
+
 `/metrics` has the programs' own counters (`fqdn_egress_datapath_events_total`:
-connections passed, DNS answers seen, matched, unparsed, truncated, forged packets
-dropped), the maps' fill against their capacity, the number of pods covered, reconcile
-results and the time from a pod's interface appearing to the programs being on it.
+connections passed, DNS answers seen, matched, unparsed, truncated, records of other
+names ignored, forged packets dropped), the maps' fill against their capacity, the number
+of pods covered, reconcile results, how long the policies have been unreadable, and the
+time from a pod's interface appearing to the programs being on it.
+
+An agent's pod is ready once it has gone over every pod of its node and swept the maps
+with nothing failing, so a rollout stops at a node where rules or programs cannot be put
+in place.
 
 Worth an alert: `fqdn_egress_policies{state="invalid"} > 0` (a policy that cannot be read
-is not in force), the address or flow map near its capacity (a full map evicts its least
-recently used entry, which ends a connection), and a rising
-`dns_answers_truncated` or `dns_answers_unparsed` (lookups the programs could not learn
-from).
+is not in force; the policy also gets a warning event), `fqdn_egress_policies_stale_seconds
+> 0` for more than a few minutes (the agent cannot read the policies and goes by the last
+it saw), `fqdn_egress_reconciles_total{result="error"}` rising, the address or flow map
+near its capacity (a full map evicts its least recently used entry, which ends a
+connection), and a rising `dns_answers_truncated` or `dns_answers_unparsed` (lookups the
+programs could not learn from).
 
 **Upgrades** restart the agents; the programs are replaced in place and the maps are
 kept. A release that changes the maps' layout says so: connections that are open through
@@ -173,7 +221,8 @@ fqdn-egress then end at the upgrade.
 
 **Uninstalling** the chart leaves the programs on the interfaces and their maps in place
 until the nodes are replaced. To remove them, first upgrade with `--set cleanup=true`,
-which makes every node run `fqdn-egress cleanup`, then uninstall.
+which makes every node run `fqdn-egress cleanup`, wait for that rollout to finish (a pod
+is ready when its node is clean), then uninstall.
 
 ## Develop
 

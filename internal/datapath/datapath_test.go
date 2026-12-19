@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,17 @@ import (
 // These tests run the programs in the kernel on hand-made packets (BPF_PROG_TEST_RUN), so
 // they need root and a BPF file system: `make test` runs them in a privileged container.
 
+// lacking skips a test that lacks what it needs. Where everything is known to be there
+// (`make test`, and so CI) it fails the test instead: a run that loaded nothing into the
+// kernel must not pass for one that did.
+func lacking(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("FQDN_EGRESS_KERNEL_TESTS") == "required" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 const (
 	next = 0xffffffff // TCX_NEXT: left to whatever comes after
 	pass = 0          // TCX_PASS
@@ -29,11 +41,13 @@ const (
 )
 
 var (
-	pod      = netip.MustParseAddr("10.0.5.7")
-	resolver = netip.MustParseAddr("10.0.0.10")
-	public   = netip.MustParseAddr("93.184.216.34")
-	public2  = netip.MustParseAddr("93.184.216.35")
-	internal = netip.MustParseAddr("10.1.2.3")
+	pod       = netip.MustParseAddr("10.0.5.7")
+	resolver  = netip.MustParseAddr("10.0.0.10")
+	resolver2 = netip.MustParseAddr("10.0.0.11")
+	public    = netip.MustParseAddr("93.184.216.34")
+	public2   = netip.MustParseAddr("93.184.216.35")
+	public3   = netip.MustParseAddr("93.184.216.36")
+	internal  = netip.MustParseAddr("10.1.2.3")
 )
 
 // skb is struct __sk_buff as far as a test run reads it: the interface the packet is on and
@@ -55,11 +69,11 @@ type harness struct {
 func load(t *testing.T, tweak func(*Options)) *harness {
 	t.Helper()
 	if os.Geteuid() != 0 {
-		t.Skip("needs root")
+		lacking(t, "needs root")
 	}
 	dir, err := os.MkdirTemp("/sys/fs/bpf", "fqdn-egress-test-")
 	if err != nil {
-		t.Skipf("no BPF file system: %v", err)
+		lacking(t, "no BPF file system: %v", err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	opts := Defaults(dir)
@@ -81,7 +95,7 @@ func load(t *testing.T, tweak func(*Options)) *harness {
 	// Two interfaces that exist: a test run looks the packet's interface up.
 	links, err := net.Interfaces()
 	if err != nil || len(links) < 2 {
-		t.Skipf("needs two network interfaces: %v", err)
+		lacking(t, "needs two network interfaces: %v", err)
 	}
 	return &harness{t: t, d: d, if1: uint32(links[0].Index), if2: uint32(links[1].Index), id: 100}
 }
@@ -180,61 +194,103 @@ func wire(name string) []byte {
 	return append(w, 0)
 }
 
+// rr is one record as it is written. The owner is bytes, so that a test can write a name in
+// full, as a pointer, or wrong.
+type rr struct {
+	owner []byte
+	typ   uint16
+	ttl   uint32
+	data  []byte
+}
+
+const (
+	query    = 0x0100 // a standard query, recursion desired
+	response = 0x8180 // its answer, without an error
+)
+
+// ptr is a compression pointer to an offset in the message.
+func ptr(off int) []byte { return []byte{0xc0 | byte(off>>8), byte(off)} }
+
+func addr(a netip.Addr) []byte {
+	b := a.As4()
+	return b[:]
+}
+
+// message builds a DNS message with one question and the records, in the answer section.
+// The question's name begins at offset 12.
+func message(id uint16, name string, qtype uint16, flags uint16, rrs ...rr) []byte {
+	m := make([]byte, 12)
+	binary.BigEndian.PutUint16(m[0:], id)
+	binary.BigEndian.PutUint16(m[2:], flags)
+	binary.BigEndian.PutUint16(m[4:], 1)
+	binary.BigEndian.PutUint16(m[6:], uint16(len(rrs)))
+	m = append(m, wire(name)...)
+	m = binary.BigEndian.AppendUint16(m, qtype)
+	m = binary.BigEndian.AppendUint16(m, 1)
+	for _, r := range rrs {
+		m = append(m, r.owner...)
+		m = binary.BigEndian.AppendUint16(m, r.typ)
+		m = binary.BigEndian.AppendUint16(m, 1)
+		m = binary.BigEndian.AppendUint32(m, r.ttl)
+		m = binary.BigEndian.AppendUint16(m, uint16(len(r.data)))
+		m = append(m, r.data...)
+	}
+	return m
+}
+
+// answersAt is where the first record of an answer to a question about name begins.
+func answersAt(name string) int { return 12 + len(wire(name)) + 4 }
+
 type record struct {
 	cname string     // a CNAME to this name, or
 	a     netip.Addr // an address
 	ttl   uint32
 }
 
-// dns builds a query (no records) or an answer. flags is added to the header's.
+// dns builds a query (no records) or an answer whose records follow one from the other:
+// the first belongs to the question's name, and each one after an alias to the alias's
+// target, written out in full. flags is added to the header's.
 func dns(id uint16, name string, qtype uint16, flags uint16, records ...record) []byte {
-	m := make([]byte, 12)
-	binary.BigEndian.PutUint16(m[0:], id)
-	if records != nil || flags != 0 {
-		flags |= 0x8180
-	} else {
-		flags = 0x0100
+	if records == nil && flags == 0 {
+		return message(id, name, qtype, query)
 	}
-	binary.BigEndian.PutUint16(m[2:], flags)
-	binary.BigEndian.PutUint16(m[4:], 1)
-	binary.BigEndian.PutUint16(m[6:], uint16(len(records)))
-	m = append(m, wire(name)...)
-	m = binary.BigEndian.AppendUint16(m, qtype)
-	m = binary.BigEndian.AppendUint16(m, 1)
-	owner := []byte{0xc0, 0x0c} // the question's name
+	var rrs []rr
+	owner := ptr(12)
 	for _, r := range records {
-		m = append(m, owner...)
 		if r.cname != "" {
-			target := wire(r.cname)
-			m = binary.BigEndian.AppendUint16(m, 5)
-			m = binary.BigEndian.AppendUint16(m, 1)
-			m = binary.BigEndian.AppendUint32(m, r.ttl)
-			m = binary.BigEndian.AppendUint16(m, uint16(len(target)))
-			m = append(m, target...)
-			owner = target // the next record belongs to the alias, written out in full
+			rrs = append(rrs, rr{owner: owner, typ: 5, ttl: r.ttl, data: wire(r.cname)})
+			owner = wire(r.cname)
 			continue
 		}
-		a := r.a.As4()
-		m = binary.BigEndian.AppendUint16(m, 1)
-		m = binary.BigEndian.AppendUint16(m, 1)
-		m = binary.BigEndian.AppendUint32(m, r.ttl)
-		m = binary.BigEndian.AppendUint16(m, 4)
-		m = append(m, a[:]...)
+		rrs = append(rrs, rr{owner: owner, typ: 1, ttl: r.ttl, data: addr(r.a)})
 	}
-	return m
+	return message(id, name, qtype, flags|response, rrs...)
+}
+
+// ask sends the pod's query for a name and returns the id and port its answer needs.
+func (h *harness) ask(ifindex uint32, name string) (id, port uint16) {
+	h.t.Helper()
+	h.id++
+	port = 40000 + h.id
+	if got := h.fromPod(ifindex, udp(pod, resolver, port, 53, message(h.id, name, 1, query))); got != next {
+		h.t.Fatalf("the query for %s was not left to the policy engine: %#x", name, got)
+	}
+	return h.id, port
+}
+
+// tell delivers a DNS message from the resolver to the pod.
+func (h *harness) tell(ifindex uint32, port uint16, m []byte) {
+	h.t.Helper()
+	if got := h.toPod(ifindex, udp(resolver, pod, 53, port, m)); got != next {
+		h.t.Fatalf("an answer was not left to the policy engine: %#x", got)
+	}
 }
 
 // resolve plays one lookup of the pod on an interface: the query out, the answer in.
 func (h *harness) resolve(ifindex uint32, name string, records ...record) {
 	h.t.Helper()
-	h.id++
-	port := 40000 + h.id
-	if got := h.fromPod(ifindex, udp(pod, resolver, port, 53, dns(h.id, name, 1, 0))); got != next {
-		h.t.Fatalf("the query for %s was not left to the policy engine: %#x", name, got)
-	}
-	if got := h.toPod(ifindex, udp(resolver, pod, 53, port, dns(h.id, name, 1, 0, records...))); got != next {
-		h.t.Fatalf("the answer for %s was not left to the policy engine: %#x", name, got)
-	}
+	id, port := h.ask(ifindex, name)
+	h.tell(ifindex, port, dns(id, name, 1, 0, records...))
 }
 
 func (h *harness) connects(ifindex uint32, to netip.Addr, port uint16) bool {
@@ -439,7 +495,7 @@ func TestManyRecords(t *testing.T) {
 	h := load(t, nil)
 	h.rules(h.if1, "example.com", 443)
 	var records []record
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 40; i++ {
 		records = append(records, record{a: netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}), ttl: 60})
 	}
 	h.resolve(h.if1, "example.com", records...)
@@ -450,21 +506,25 @@ func TestManyRecords(t *testing.T) {
 		}
 	}
 	// MAX_ANSWERS in bpf/fqdn_egress.c.
-	if passed != 24 {
-		t.Errorf("%d of 30 records were learned, want the first 24", passed)
+	if passed != 32 {
+		t.Errorf("%d of 40 records were learned, want the first 32", passed)
 	}
 }
 
 func TestExpiry(t *testing.T) {
 	h := load(t, func(o *Options) { o.MinHold = time.Second; o.FlowIdle = time.Second })
 	h.rules(h.if1, "example.com", 443)
-	h.resolve(h.if1, "example.com", record{a: public, ttl: 0})
+	// A TTL with its highest bit set is zero (RFC 2181, section 8), not 68 years.
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 0}, record{a: public2, ttl: 0x80000e10}, record{a: public3, ttl: 3600})
 	if !h.connects(h.if1, public, 443) {
 		t.Fatal("not passed right after the answer")
 	}
 	time.Sleep(1200 * time.Millisecond)
 	if h.connects(h.if1, public, 443) {
 		t.Error("passed after the address expired and the flow went silent")
+	}
+	if h.connects(h.if1, public2, 443) {
+		t.Error("an address with a TTL that is none outlived the shortest time an address is kept")
 	}
 	if got := h.toPod(h.if1, tcp(public, pod, 443, 50000, ack)); got != next {
 		t.Errorf("a packet of a flow that went silent: %#x", got)
@@ -474,8 +534,11 @@ func TestExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.Addresses != 0 || u.Flows != 0 || u.Names != 1 {
-		t.Errorf("after collecting: %+v, want only the rule left", u)
+	if u.Addresses != 1 || u.Flows != 0 || u.Names != 1 {
+		t.Errorf("after collecting: %+v, want the rule and the address with an hour to live", u)
+	}
+	if !h.connects(h.if1, public3, 443) {
+		t.Error("the address with an hour to live did not survive the collection")
 	}
 }
 
@@ -662,7 +725,7 @@ func TestAttach(t *testing.T) {
 	name := fmt.Sprintf("fqt%d", os.Getpid()%100000)
 	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}, PeerName: name + "p"}
 	if err := netlink.LinkAdd(veth); err != nil {
-		t.Skipf("cannot make a veth pair: %v", err)
+		lacking(t, "cannot make a veth pair: %v", err)
 	}
 	t.Cleanup(func() { netlink.LinkDel(veth) })
 	link, err := net.InterfaceByName(name)
@@ -755,5 +818,398 @@ func TestMapsThatDoNotFit(t *testing.T) {
 	}
 	if second.Names(h.if1) != 0 {
 		t.Error("the new maps hold the old rules")
+	}
+}
+
+func TestRecordsOfOtherNames(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	id, port := h.ask(h.if1, "example.com")
+	h.tell(h.if1, port, message(id, "example.com", 1, response,
+		rr{owner: ptr(12), typ: 1, ttl: 60, data: addr(public)},
+		// Not what was asked, though it is in the answer: another name's address, and
+		// an alias that does not lead from the question, with where it leads.
+		rr{owner: wire("other.example.net"), typ: 1, ttl: 60, data: addr(public2)},
+		rr{owner: wire("alias.example.net"), typ: 5, ttl: 60, data: wire("target.example.net")},
+		rr{owner: wire("target.example.net"), typ: 1, ttl: 60, data: addr(public3)},
+	))
+	if !h.connects(h.if1, public, 443) {
+		t.Error("the question's own address was not passed")
+	}
+	if h.connects(h.if1, public2, 443) || h.connects(h.if1, public3, 443) {
+		t.Error("an address of a name that was not asked for was passed")
+	}
+	if got := h.counter("dns_records_unrelated"); got != 3 {
+		t.Errorf("dns_records_unrelated = %d, want 3", got)
+	}
+}
+
+func TestCompressedNames(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "www.example.com", 443)
+	// As a resolver that compresses writes it: the alias's target is one label and a
+	// pointer to the rest of the question's name, and the next record's owner is a pointer
+	// to that target.
+	const name = "www.example.com"
+	first := answersAt(name)
+	target := append([]byte{4, 'e', 'd', 'g', 'e'}, ptr(12+4)...) // edge.example.com
+	targetAt := first + 2 + 10                                    // after the owner and the record's fixed part
+	id, port := h.ask(h.if1, name)
+	h.tell(h.if1, port, message(id, name, 1, response,
+		rr{owner: ptr(12), typ: 5, ttl: 60, data: target},
+		rr{owner: ptr(targetAt), typ: 1, ttl: 60, data: addr(public)},
+		// The same name written out, in other letters.
+		rr{owner: wire("EDGE.Example.COM"), typ: 1, ttl: 60, data: addr(public2)},
+	))
+	for _, a := range []netip.Addr{public, public2} {
+		if !h.connects(h.if1, a, 443) {
+			t.Errorf("%s, behind a compressed alias, was not passed", a)
+		}
+	}
+	if u, x := h.counter("dns_answers_unparsed"), h.counter("dns_records_unrelated"); u != 0 || x != 0 {
+		t.Errorf("unparsed %d, unrelated %d: want none", u, x)
+	}
+}
+
+func TestBrokenAnswers(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	const name = "example.com"
+	first := answersAt(name)
+	good := rr{owner: ptr(12), typ: 1, ttl: 60, data: addr(public)}
+	cut := func(m []byte, n int) []byte { return m[:len(m)-n] }
+	count := func(m []byte, n uint16) []byte { binary.BigEndian.PutUint16(m[6:], n); return m }
+
+	cases := map[string][]byte{
+		"a pointer that leads forward":       message(0, name, 1, response, good, rr{owner: ptr(first + 200), typ: 1, ttl: 60, data: addr(public2)}),
+		"a pointer to itself":                message(0, name, 1, response, good, rr{owner: ptr(first + 16), typ: 1, ttl: 60, data: addr(public2)}),
+		"a pointer into the header":          message(0, name, 1, response, good, rr{owner: ptr(4), typ: 1, ttl: 60, data: addr(public2)}),
+		"a label that runs off the end":      message(0, name, 1, response, good, rr{owner: []byte{40, 'x'}, typ: 1, ttl: 60, data: addr(public2)}),
+		"a record cut short":                 cut(message(0, name, 1, response, good, good), 2),
+		"fewer records than the header says": count(message(0, name, 1, response, good), 2),
+		"an address that is not four bytes":  message(0, name, 1, response, good, rr{owner: ptr(12), typ: 1, ttl: 60, data: make([]byte, 16)}),
+		"an alias that is not a name":        message(0, name, 1, response, good, rr{owner: ptr(12), typ: 5, ttl: 60, data: []byte{3, 'a', 'b'}}),
+	}
+	want := uint64(0)
+	for what, m := range cases {
+		id, port := h.ask(h.if1, name)
+		binary.BigEndian.PutUint16(m[0:], id)
+		h.tell(h.if1, port, m)
+		want++
+		// Its first record is in order, and still nothing of it is taken: an answer is
+		// read whole or not at all.
+		if h.connects(h.if1, public, 443) || h.connects(h.if1, public2, 443) {
+			t.Errorf("%s: an address of an answer that cannot be read was passed", what)
+		}
+		if got := h.counter("dns_answers_unparsed"); got != want {
+			t.Errorf("%s: dns_answers_unparsed = %d, want %d", what, got, want)
+		}
+	}
+}
+
+func TestDatagrams(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	answer := func(id uint16) []byte { return dns(id, "example.com", 1, 0, record{a: public, ttl: 60}) }
+
+	// A piece of a datagram: the rest may say anything.
+	id, port := h.ask(h.if1, "example.com")
+	piece := udp(resolver, pod, 53, port, answer(id))
+	piece[14+6] |= 0x20 // more fragments
+	h.toPod(h.if1, piece)
+	// One that says it is shorter than the packet: its records lie beyond its end.
+	short := udp(resolver, pod, 53, port, answer(id))
+	binary.BigEndian.PutUint16(short[14+20+4:], uint16(8+answersAt("example.com")))
+	h.toPod(h.if1, short)
+	if h.connects(h.if1, public, 443) {
+		t.Fatal("a piece of an answer, or what lies beyond one, was learned from")
+	}
+	if got := h.counter("dns_answers_unparsed"); got != 2 {
+		t.Errorf("dns_answers_unparsed = %d, want 2", got)
+	}
+	// And one that says it is longer.
+	id, port = h.ask(h.if1, "example.com")
+	long := udp(resolver, pod, 53, port, answer(id))
+	binary.BigEndian.PutUint16(long[14+20+4:], uint16(len(long)))
+	h.toPod(h.if1, long)
+	if h.connects(h.if1, public, 443) {
+		t.Fatal("a datagram longer than its packet was learned from")
+	}
+	// The whole answer to that query is still believed.
+	h.tell(h.if1, port, answer(id))
+	if !h.connects(h.if1, public, 443) {
+		t.Error("the whole answer was not believed after the broken ones")
+	}
+}
+
+func TestAnswerToAnotherQuestion(t *testing.T) {
+	h := load(t, nil)
+	if err := h.d.SetResolvers([]netip.Addr{resolver, resolver2}); err != nil {
+		t.Fatal(err)
+	}
+	h.rules(h.if1, "a.example.com b.example.com", 443)
+
+	// The pod asked about one name; an answer about another, even an allowed one, with the
+	// same id to the same port is not the answer.
+	id, port := h.ask(h.if1, "a.example.com")
+	h.tell(h.if1, port, dns(id, "b.example.com", 1, 0, record{a: public2, ttl: 60}))
+	// Nor is the right answer from a resolver the pod did not ask.
+	h.toPod(h.if1, udp(resolver2, pod, 53, port, dns(id, "a.example.com", 1, 0, record{a: public3, ttl: 60})))
+	if h.connects(h.if1, public2, 443) || h.connects(h.if1, public3, 443) {
+		t.Fatal("an answer to something else, or from someone else, opened an address")
+	}
+	if got := h.counter("dns_answers_unsolicited"); got != 2 {
+		t.Errorf("dns_answers_unsolicited = %d, want 2", got)
+	}
+	// The query is still open for its own answer.
+	h.tell(h.if1, port, dns(id, "A.Example.Com", 1, 0, record{a: public, ttl: 60}))
+	if !h.connects(h.if1, public, 443) {
+		t.Error("the answer to the question that was asked was not believed")
+	}
+
+	// What is no query leaves nothing to answer: a response, and a message with two questions.
+	h.fromPod(h.if1, udp(pod, resolver, 44000, 53, message(900, "a.example.com", 1, response)))
+	two := message(901, "a.example.com", 1, query)
+	binary.BigEndian.PutUint16(two[4:], 2)
+	h.fromPod(h.if1, udp(pod, resolver, 44001, 53, two))
+	before := h.counter("dns_answers_unsolicited")
+	h.toPod(h.if1, udp(resolver, pod, 53, 44000, dns(900, "a.example.com", 1, 0, record{a: public2, ttl: 60})))
+	h.toPod(h.if1, udp(resolver, pod, 53, 44001, dns(901, "a.example.com", 1, 0, record{a: public2, ttl: 60})))
+	if h.connects(h.if1, public2, 443) || h.counter("dns_answers_unsolicited") != before+2 {
+		t.Error("an answer was believed though no query went out for it")
+	}
+}
+
+func TestSharedAddress(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "a.example.com b.example.com c.example.com", 443)
+	// Three names behind one address, as with a content network.
+	for _, n := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		h.resolve(h.if1, n, record{a: public, ttl: 60})
+	}
+	// The name that was resolved last goes: the others still vouch for the address.
+	h.rules(h.if1, "a.example.com b.example.com", 443)
+	if !h.connects(h.if1, public, 443) {
+		t.Fatal("an address two remaining names resolve to went with a third")
+	}
+	h.rules(h.if1, "b.example.com", 443)
+	if !h.connects(h.if1, public, 443) {
+		t.Fatal("an address one remaining name resolves to went with another")
+	}
+	h.rules(h.if1, "d.example.com", 443)
+	if h.connects(h.if1, public, 443) {
+		t.Error("an address no remaining name resolves to is still passed")
+	}
+}
+
+func TestNoConnectionFromOutside(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60})
+	if !h.connects(h.if1, public, 443) {
+		t.Fatal("not passed")
+	}
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 50000, syn|ack)); got != pass {
+		t.Errorf("the reply of the pod's own connection: %#x", got)
+	}
+	// The same ports the other way round: a connection of the peer's making, which the
+	// pod's rules for what goes out say nothing about.
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 50000, syn)); got != next {
+		t.Errorf("a SYN to the pod on the ports of a passed flow: %#x, want it left to the policy engine", got)
+	}
+}
+
+func TestFullMapStillRevokes(t *testing.T) {
+	h := load(t, func(o *Options) { o.MaxNames = 2 })
+	h.rules(h.if1, "a.example.com b.example.com", 443)
+	h.resolve(h.if1, "b.example.com", record{a: public, ttl: 60})
+	// One name for another, with no room for both at once: the old one makes room.
+	h.rules(h.if1, "a.example.com c.example.com", 443)
+	if h.connects(h.if1, public, 443) {
+		t.Error("what the replaced name had opened is still passed")
+	}
+	h.resolve(h.if1, "c.example.com", record{a: public2, ttl: 60})
+	if !h.connects(h.if1, public2, 443) {
+		t.Error("the name that took the place is not in force")
+	}
+	// More than fits: what could not be written is an error, and what had to go is gone.
+	p := func(s string) dnsname.Pattern { p, _ := dnsname.Parse(s); return p }
+	_, err := h.d.SetNames(h.if1, policy.Rules{p("x.example.com"): {443}, p("y.example.com"): {443}, p("z.example.com"): {443}})
+	if err == nil {
+		t.Fatal("three names in a map for two were accepted")
+	}
+	if h.connects(h.if1, public2, 443) {
+		t.Error("a name that left the rules kept its address when the new rules did not fit")
+	}
+}
+
+func TestCollectionRevokes(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com example.org", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60})
+	h.resolve(h.if1, "example.org", record{a: public2, ttl: 60})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	h.fromPod(h.if1, tcp(pod, public2, 51001, 443, syn))
+	alive := func(to netip.Addr, sport uint16) bool { return h.toPod(h.if1, tcp(to, pod, 443, sport, ack)) == pass }
+
+	// A rule that went without its addresses and flows going with it, as when the agent
+	// stops between the two.
+	for k := range h.d.names[h.if1] {
+		if dnsname.FromWire(k.Name[:]) == "example.com" {
+			if err := h.d.maps.FqdnNames.Delete(&k); err != nil {
+				t.Fatal(err)
+			}
+			delete(h.d.names[h.if1], k)
+		}
+	}
+	if !h.connects(h.if1, public, 443) || !alive(public, 51000) {
+		t.Fatal("the test did not leave anything behind")
+	}
+	u, err := h.d.Collect(func(uint32) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.connects(h.if1, public, 443) || alive(public, 51000) {
+		t.Error("what no rule accounts for survived a collection")
+	}
+	if !h.connects(h.if1, public2, 443) || !alive(public2, 51001) {
+		t.Error("what a rule still accounts for did not")
+	}
+	if u.Names != 1 || u.Addresses != 1 {
+		t.Errorf("after collecting: %+v, want one name and one address", u)
+	}
+}
+
+func TestDeniedRangesTighten(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60}, record{a: public3, ttl: 60})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	other := netip.MustParseAddr("198.51.100.20")
+	h.resolve(h.if1, "example.com", record{a: other, ttl: 60})
+	h.fromPod(h.if1, tcp(pod, other, 51001, 443, syn))
+
+	// The agent comes back with a range more: what was learned inside it is gone at once.
+	if err := h.d.SetDenied([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("93.184.216.0/24")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.connects(h.if1, public, 443) || h.connects(h.if1, public3, 443) {
+		t.Error("an address in a range that is denied now is still passed")
+	}
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)); got != next {
+		t.Errorf("a flow to an address that is denied now: %#x", got)
+	}
+	if !h.connects(h.if1, other, 443) || h.toPod(h.if1, tcp(other, pod, 443, 51001, ack)) != pass {
+		t.Error("an address outside the new range lost its place")
+	}
+}
+
+func TestClaim(t *testing.T) {
+	h := load(t, nil)
+	one, two := [16]byte{1}, [16]byte{2}
+	claim := func(what string, ifindex uint32, owner [16]byte, want bool) {
+		t.Helper()
+		purged, err := h.d.Claim(ifindex, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if purged != want {
+			t.Errorf("%s: purged = %v, want %v", what, purged, want)
+		}
+	}
+	claim("an interface nobody had", h.if1, one, false)
+	h.rules(h.if1, "example.com", 443)
+	h.rules(h.if2, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60})
+	h.resolve(h.if2, "example.com", record{a: public, ttl: 60})
+
+	// The same pod again, as after a restart of the agent: what it learned stays.
+	claim("the same pod", h.if1, one, false)
+	if !h.connects(h.if1, public, 443) {
+		t.Fatal("a pod lost what it had learned by claiming its own interface")
+	}
+	// Another pod on the interface: nothing of the first is left for it.
+	claim("another pod", h.if1, two, true)
+	if h.connects(h.if1, public, 443) || h.d.Names(h.if1) != 0 {
+		t.Error("a pod inherited the rules or addresses of the one before it")
+	}
+	if !h.connects(h.if2, public, 443) {
+		t.Error("another interface lost its address")
+	}
+	// Entries with no owner on record are nobody's to keep.
+	claim("the second interface, which has rules and no owner", h.if2, one, true)
+	if h.connects(h.if2, public, 443) {
+		t.Error("entries of no known owner were kept")
+	}
+	// Collecting forgets the owner of an interface that is gone, and keeps the other's.
+	if _, err := h.d.Collect(func(i uint32) bool { return i == h.if2 }); err != nil {
+		t.Fatal(err)
+	}
+	claim("an interface whose owner was collected", h.if1, one, false)
+	claim("an interface whose owner was kept", h.if2, one, false)
+}
+
+func TestSnapshot(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443, 8443)
+	h.rules(h.if2, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60}, record{a: public2, ttl: 60})
+	h.resolve(h.if2, "example.com", record{a: public, ttl: 60})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	snap, err := h.d.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Addresses[h.if1]) != 4 || len(snap.Addresses[h.if2]) != 1 || snap.Flows[h.if1] != 1 || snap.Flows[h.if2] != 0 {
+		t.Errorf("snapshot: %+v", snap)
+	}
+	for _, a := range snap.Addresses[h.if1] {
+		if a.Expires < 100*time.Second || a.Expires > 121*time.Second {
+			t.Errorf("%s:%d expires in %s, want the shortest time an address is kept", a.Addr, a.Port, a.Expires)
+		}
+	}
+}
+
+func TestInterruptedReplacement(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60})
+	// An agent that stopped while it was replacing the maps: some are new, some are not.
+	mark := filepath.Join(h.d.opts.PinPath, resetMark)
+	if err := os.Mkdir(mark, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(h.d.opts.PinPath, "fqdn_names")); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Load(h.d.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if !second.Reset {
+		t.Error("the mix of maps was taken for a whole set")
+	}
+	if _, err := os.Stat(mark); !os.IsNotExist(err) {
+		t.Errorf("the mark is still there: %v", err)
+	}
+	snap, err := second.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Addresses) != 0 {
+		t.Errorf("addresses of the old maps are in the new ones: %+v", snap.Addresses)
+	}
+	// What is left of an agent can be opened and removed even when maps are missing.
+	if err := os.Remove(filepath.Join(h.d.opts.PinPath, "fqdn_flows")); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := Open(h.d.opts.PinPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if err := opened.Remove(); err != nil {
+		t.Fatal(err)
 	}
 }

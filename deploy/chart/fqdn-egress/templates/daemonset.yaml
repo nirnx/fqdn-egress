@@ -39,10 +39,12 @@ spec:
           image: {{ include "fqdn-egress.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if .Values.cleanup }}
+          # Ready once this node is clean, so that a finished rollout means every node is.
           args:
             - cleanup
             - -bpffs=/sys/fs/bpf/fqdn-egress
             - -wait
+            - -listen=:{{ .Values.port }}
           {{- else }}
           args:
             - agent
@@ -51,6 +53,7 @@ spec:
             - -log-level={{ .Values.logLevel }}
             - -resync={{ .Values.resync }}
             - -veth-prefix={{ .Values.vethPrefix }}
+            - -stale-policies-after={{ .Values.stalePoliciesAfter }}
             - -flow-idle={{ .Values.flows.idle }}
             - -flow-linger={{ .Values.flows.linger }}
             - -min-hold={{ .Values.hold.min }}
@@ -70,6 +73,7 @@ spec:
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -91,7 +95,6 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 20
             failureThreshold: 3
-          {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

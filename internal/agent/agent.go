@@ -3,6 +3,8 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -24,6 +26,7 @@ import (
 type Dataplane interface {
 	Attach(ifindex int) error
 	Detach(ifindex int) error
+	Claim(ifindex uint32, owner [16]byte) (purged bool, err error)
 	SetNames(ifindex uint32, rules policy.Rules) (revoked int, err error)
 	Purge(ifindex uint32) error
 	Attached() (map[int]bool, error)
@@ -31,8 +34,7 @@ type Dataplane interface {
 	PruneGenerations() error
 	Counters() (map[string]uint64, error)
 	Rules(ifindex uint32) map[string][]uint16
-	Addresses(ifindex uint32) ([]datapath.Address, error)
-	Flows(ifindex uint32) (int, error)
+	Snapshot() (datapath.Snapshot, error)
 }
 
 // Link is the host's end of a pod's interface.
@@ -44,13 +46,15 @@ type Link struct {
 // Links finds pods' interfaces on the host.
 type Links interface {
 	// Find gives the host's end of a pod's interface. ip is the zero Addr while the pod
-	// has no address yet. ok is false while the interface does not exist.
+	// has no address yet. ok is false while the pod has no interface that is known to be
+	// its own.
 	Find(namespace, name string, ip netip.Addr) (link Link, ok bool, err error)
 }
 
 type podState struct {
 	uid      types.UID
 	link     Link
+	attached bool
 	names    int
 	problems string
 	since    time.Time
@@ -67,7 +71,8 @@ type Agent struct {
 	mu       sync.Mutex
 	policies map[string]map[string]*policy.Policy // by namespace and name; nil: could not be read
 	state    map[string]*podState                 // by namespace/name
-	told     map[types.UID]string                 // the last warning each pod got
+	owners   map[int]string                       // interface index → the pod in state that has it
+	told     map[string]string                    // the last warning each pod got, by namespace/name
 	usage    datapath.Usage
 	swept    time.Time
 }
@@ -81,24 +86,33 @@ func New(log *slog.Logger, dp Dataplane, links Links, events record.EventRecorde
 		metrics:  metrics,
 		policies: map[string]map[string]*policy.Policy{},
 		state:    map[string]*podState{},
-		told:     map[types.UID]string{},
+		owners:   map[int]string{},
+		told:     map[string]string{},
 	}
+}
+
+func (a *Agent) setPolicy(u *unstructured.Unstructured) {
+	p, err := policy.Parse(u)
+	if err != nil {
+		// The CRD's schema refuses what the parser refuses; this is for what got past it.
+		a.log.Warn("a policy cannot be read and is not in force", "namespace", u.GetNamespace(), "policy", u.GetName(), "error", err)
+		if a.events != nil {
+			a.events.Event(u, corev1.EventTypeWarning, "Invalid", "not in force: "+err.Error())
+		}
+		p = nil
+	}
+	if a.policies[u.GetNamespace()] == nil {
+		a.policies[u.GetNamespace()] = map[string]*policy.Policy{}
+	}
+	a.policies[u.GetNamespace()][u.GetName()] = p
 }
 
 // SetPolicy takes in a policy that was created or changed. A policy that cannot be read
 // selects nothing: what it allowed before is revoked at the pods' next reconcile.
 func (a *Agent) SetPolicy(u *unstructured.Unstructured) {
-	p, err := policy.Parse(u)
-	if err != nil {
-		a.log.Warn("a policy cannot be read and is not in force", "namespace", u.GetNamespace(), "policy", u.GetName(), "error", err)
-		p = nil
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.policies[u.GetNamespace()] == nil {
-		a.policies[u.GetNamespace()] = map[string]*policy.Policy{}
-	}
-	a.policies[u.GetNamespace()][u.GetName()] = p
+	a.setPolicy(u)
 	a.countPolicies()
 }
 
@@ -108,6 +122,19 @@ func (a *Agent) DeletePolicy(namespace, name string) {
 	delete(a.policies[namespace], name)
 	if len(a.policies[namespace]) == 0 {
 		delete(a.policies, namespace)
+	}
+	a.countPolicies()
+}
+
+// ReplacePolicies makes the policies exactly what list holds. With an empty list no pod has
+// rules any more: what the agent does when it is told to stop trusting policies it can no
+// longer read.
+func (a *Agent) ReplacePolicies(list []*unstructured.Unstructured) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.policies = map[string]map[string]*policy.Policy{}
+	for _, u := range list {
+		a.setPolicy(u)
 	}
 	a.countPolicies()
 }
@@ -153,6 +180,14 @@ func podIP(pod *corev1.Pod) netip.Addr {
 	return ip
 }
 
+// ownerOf is what the maps remember a pod by: enough of a hash of its UID to tell it from
+// every other pod.
+func ownerOf(uid types.UID) (id [16]byte) {
+	sum := sha256.Sum256([]byte(uid))
+	copy(id[:], sum[:])
+	return id
+}
+
 // Reconcile brings one pod's interface to what the policies of now say. pod is nil when the
 // pod is gone. waiting reports a pod that has rules but no interface yet: the caller comes
 // back when an interface appears, or after a while.
@@ -170,6 +205,7 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 		st = nil
 	}
 	if pod == nil {
+		delete(a.told, key)
 		return false, nil
 	}
 
@@ -181,7 +217,7 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 		rules, problems = a.rulesFor(pod)
 	}
 	if len(rules) > 0 && pod.Spec.HostNetwork {
-		a.tell(pod, "HostNetwork", "an FQDNEgressPolicy selects this pod, but a pod on the host's network has no interface of its own: nothing is in force for it")
+		a.tell(key, pod, "HostNetwork", "an FQDNEgressPolicy selects this pod, but a pod on the host's network has no interface of its own: nothing is in force for it")
 		rules = nil
 	}
 	if len(rules) == 0 {
@@ -193,6 +229,13 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 
 	link, ok, err := a.links.Find(pod.Namespace, pod.Name, podIP(pod))
 	if err != nil {
+		// Nothing says the interface on record stopped being the pod's, so the rules of
+		// now go to it: a permission that was taken away does not wait for whatever
+		// keeps the interface from being found.
+		if st != nil {
+			_, serr := a.apply(key, st, rules)
+			err = errors.Join(err, serr)
+		}
 		return false, fmt.Errorf("finding the interface: %w", err)
 	}
 	if !ok {
@@ -211,54 +254,90 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 		st = nil
 	}
 
-	// The rules first: the programs then learn from the first answer they see.
-	revoked, err := a.dp.SetNames(uint32(link.Index), rules)
-	if a.metrics != nil && revoked > 0 {
-		a.metrics.revoked.Add(float64(revoked))
+	fresh := st == nil
+	if fresh {
+		// An interface has one pod. A record that says otherwise is of a pod whose end
+		// this agent has not been told about yet; it has nothing left to release.
+		if prev, taken := a.owners[link.Index]; taken && prev != key {
+			a.log.Warn("an interface changed hands before its pod was seen to go", "interface", link.Name, "from", prev, "to", key)
+			delete(a.state, prev)
+		}
+		// What the maps hold for this interface stays only if it is this pod's, as it is
+		// after a restart of the agent. Anything else is forgotten before a rule is written.
+		purged, err := a.dp.Claim(uint32(link.Index), ownerOf(pod.UID))
+		if err != nil {
+			return false, fmt.Errorf("claiming %s: %w", link.Name, err)
+		}
+		if purged {
+			a.log.Info("an interface held another pod's entries: forgotten", "pod", key, "interface", link.Name)
+		}
+		// On record from here on, so that whatever fails below is undone when the pod
+		// or its rules go.
+		st = &podState{uid: pod.UID, link: link, since: time.Now()}
+		a.state[key] = st
+		a.owners[link.Index] = key
 	}
+
+	revoked, err := a.apply(key, st, rules)
 	if err != nil {
-		return false, fmt.Errorf("writing the rules of %s: %w", link.Name, err)
+		return false, err
 	}
 	if err := a.dp.Attach(link.Index); err != nil {
 		return false, fmt.Errorf("attaching to %s: %w", link.Name, err)
 	}
-
-	text := strings.Join(problems, "; ")
-	if st == nil {
-		st = &podState{uid: pod.UID, link: link, since: time.Now()}
-		a.state[key] = st
+	if !st.attached {
+		st.attached = true
 		a.log.Info("attached", "pod", key, "interface", link.Name, "ifindex", link.Index, "names", len(rules))
 	} else if st.names != len(rules) || revoked > 0 {
 		a.log.Info("rules changed", "pod", key, "interface", link.Name, "names", len(rules), "revoked", revoked)
 	}
 	st.names = len(rules)
+
+	text := strings.Join(problems, "; ")
 	if text != "" && text != st.problems {
-		a.tell(pod, "TooManyPorts", text)
+		a.tell(key, pod, "TooManyPorts", text)
 	}
 	st.problems = text
 	return false, nil
 }
 
-// release takes the programs off a pod's interface and forgets what they knew.
-func (a *Agent) release(key string, st *podState) error {
-	if err := a.dp.Detach(st.link.Index); err != nil {
-		return fmt.Errorf("detaching from %s: %w", st.link.Name, err)
+// apply writes a pod's rules for the interface it has on record. The rules come before the
+// programs: those then learn from the first answer they see.
+func (a *Agent) apply(key string, st *podState, rules policy.Rules) (revoked int, err error) {
+	revoked, err = a.dp.SetNames(uint32(st.link.Index), rules)
+	if a.metrics != nil && revoked > 0 {
+		a.metrics.revoked.Add(float64(revoked))
 	}
-	if err := a.dp.Purge(uint32(st.link.Index)); err != nil {
-		return fmt.Errorf("forgetting %s: %w", st.link.Name, err)
+	if err != nil {
+		return revoked, fmt.Errorf("writing the rules of %s for %s: %w", st.link.Name, key, err)
+	}
+	return revoked, nil
+}
+
+// release takes the programs off a pod's interface and forgets what they knew. A pod whose
+// interface has since become another's has nothing there to take away.
+func (a *Agent) release(key string, st *podState) error {
+	if a.owners[st.link.Index] == key {
+		if err := a.dp.Detach(st.link.Index); err != nil {
+			return fmt.Errorf("detaching from %s: %w", st.link.Name, err)
+		}
+		if err := a.dp.Purge(uint32(st.link.Index)); err != nil {
+			return fmt.Errorf("forgetting %s: %w", st.link.Name, err)
+		}
+		delete(a.owners, st.link.Index)
 	}
 	delete(a.state, key)
-	delete(a.told, st.uid)
 	a.log.Info("released", "pod", key, "interface", st.link.Name, "ifindex", st.link.Index)
 	return nil
 }
 
-func (a *Agent) tell(pod *corev1.Pod, reason, message string) {
-	if a.told[pod.UID] == reason+message {
+func (a *Agent) tell(key string, pod *corev1.Pod, reason, message string) {
+	said := string(pod.UID) + reason + message
+	if a.told[key] == said {
 		return
 	}
-	a.told[pod.UID] = reason + message
-	a.log.Warn(message, "pod", pod.Namespace+"/"+pod.Name, "reason", reason)
+	a.told[key] = said
+	a.log.Warn(message, "pod", key, "reason", reason)
 	if a.events != nil {
 		a.events.Event(pod, corev1.EventTypeWarning, reason, message)
 	}
@@ -279,8 +358,9 @@ func (a *Agent) count(waiting bool, err error) {
 }
 
 // Sweep cleans up after everything Reconcile is not told about: pods that went while the
-// agent was away, interfaces that still carry the programs of an earlier run, and entries
-// that have expired. known holds the pods of the node, by namespace/name.
+// agent was away, interfaces that still carry the programs of an earlier run, entries that
+// have expired, and entries the rules of now do not account for. known holds the pods of
+// the node, by namespace/name.
 func (a *Agent) Sweep(known map[string]bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -292,16 +372,17 @@ func (a *Agent) Sweep(known map[string]bool) error {
 			}
 		}
 	}
-	claimed := make(map[int]bool, len(a.state))
-	for _, st := range a.state {
-		claimed[st.link.Index] = true
+	for key := range a.told {
+		if !known[key] {
+			delete(a.told, key)
+		}
 	}
 	attached, err := a.dp.Attached()
 	if err != nil {
 		return fmt.Errorf("listing the interfaces: %w", err)
 	}
 	for ifindex := range attached {
-		if claimed[ifindex] {
+		if _, claimed := a.owners[ifindex]; claimed {
 			continue
 		}
 		a.log.Info("an interface no pod claims carried the programs", "ifindex", ifindex)
@@ -309,7 +390,10 @@ func (a *Agent) Sweep(known map[string]bool) error {
 			return err
 		}
 	}
-	usage, err := a.dp.Collect(func(ifindex uint32) bool { return claimed[int(ifindex)] })
+	usage, err := a.dp.Collect(func(ifindex uint32) bool {
+		_, claimed := a.owners[int(ifindex)]
+		return claimed
+	})
 	if err != nil {
 		return fmt.Errorf("collecting: %w", err)
 	}
@@ -375,14 +459,16 @@ func (a *Agent) Status() (Status, error) {
 	if out.Counters, err = a.dp.Counters(); err != nil {
 		return out, err
 	}
+	// The maps are read once for all pods: they hold the whole node's entries.
+	snap, err := a.dp.Snapshot()
+	if err != nil {
+		return out, err
+	}
 	for key, st := range a.state {
+		ifindex := uint32(st.link.Index)
 		ps := PodStatus{Pod: key, Interface: st.link.Name, Ifindex: st.link.Index, Since: st.since,
-			Rules: a.dp.Rules(uint32(st.link.Index)), Problems: st.problems}
-		addrs, err := a.dp.Addresses(uint32(st.link.Index))
-		if err != nil {
-			return out, err
-		}
-		for _, ad := range addrs {
+			Rules: a.dp.Rules(ifindex), Flows: snap.Flows[ifindex], Problems: st.problems}
+		for _, ad := range snap.Addresses[ifindex] {
 			ps.Addresses = append(ps.Addresses, AddressStatus{Address: ad.Addr.String(), Port: ad.Port, ExpiresIn: int(ad.Expires.Seconds())})
 		}
 		sort.Slice(ps.Addresses, func(i, j int) bool {
@@ -391,9 +477,6 @@ func (a *Agent) Status() (Status, error) {
 			}
 			return ps.Addresses[i].Port < ps.Addresses[j].Port
 		})
-		if ps.Flows, err = a.dp.Flows(uint32(st.link.Index)); err != nil {
-			return out, err
-		}
 		out.Pods = append(out.Pods, ps)
 	}
 	sort.Slice(out.Pods, func(i, j int) bool { return out.Pods[i].Pod < out.Pods[j].Pod })

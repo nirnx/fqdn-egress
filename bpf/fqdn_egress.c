@@ -2,25 +2,28 @@
 /*
  * fqdn-egress: two tcx programs for the host side of a pod's veth.
  *
- * They run before the classic tc filters a CNI's policy engine attaches there
- * (the AWS VPC CNI's network policy agent does), and any verdict of theirs
- * other than TCX_NEXT ends the hook, so the classic filters do not see the
- * packet. They pass or step aside, and a pod without these programs has
- * exactly what its NetworkPolicies give it. One thing is dropped: a packet a
- * pod sends from port 53 under a trusted resolver's address, which can only be
- * a forged DNS answer.
+ * They run before the classic tc filters the AWS VPC CNI's network policy
+ * agent attaches there, and any verdict of theirs other than TCX_NEXT ends the
+ * hook, so the classic filters do not see the packet. They pass or step aside,
+ * and a pod without these programs has exactly what its NetworkPolicies give
+ * it. One thing is dropped: a packet a pod sends from port 53 under a trusted
+ * resolver's address, which can only be a forged DNS answer.
  *
  *   fqdn_from_pod (tcx ingress of the veth: what the pod sends)
- *     - a DNS query to a trusted resolver is remembered (port and id);
+ *     - a DNS query to a trusted resolver is remembered: its port, id,
+ *       resolver and question;
  *     - a packet from port 53 in a trusted resolver's name is dropped;
  *     - TCP to an address and port that a DNS answer to this pod held for a
  *       name its policy allows is passed, and the flow remembered.
  *   fqdn_to_pod (tcx egress of the veth: what reaches the pod)
- *     - TCP of a remembered flow is passed;
- *     - a DNS answer from a trusted resolver to a remembered query is read: if
- *       its question is an allowed name, its A records become allowed
- *       addresses for the name's ports until the record's TTL has passed.
- *       The answer itself is not passed: the policy engine still judges it.
+ *     - TCP of a remembered flow is passed, except a SYN, which no flow of
+ *       the pod's own making begins with;
+ *     - a DNS answer from the resolver a remembered query went to, to that
+ *       query's question, is read: if the question is an allowed name, the A
+ *       records of that name and of the aliases that lead from it become
+ *       allowed addresses for the name's ports until the record's TTL has
+ *       passed. The answer itself is not passed: the policy engine still
+ *       judges it.
  *
  * Every map entry carries the interface index, so one set of maps serves all
  * pods of the node and a pod only ever sees its own names and addresses.
@@ -35,12 +38,16 @@
 #include <bpf/bpf_endian.h>
 
 #define NAME_LEN     64		/* longest name or wildcard suffix in a rule, in wire format */
-#define QNAME_LEN    255	/* longest name in a question (RFC 1035) */
-#define MAX_QLABELS  16		/* a question with more labels is not read */
+#define MAX_QLABELS  16		/* a question with more labels matches no rule; a power of two */
 #define MAX_PORTS    8
-#define MAX_ANSWERS  24
-#define MAX_LABELS   32		/* of a record's owner name, which is only skipped */
+#define MAX_ANSWERS  32		/* records of an answer that are read, and addresses kept; a power of two */
+#define MAX_CHAIN    8		/* the question and the aliases that lead from it; a power of two */
+#define MAX_STEPS    48		/* labels and compression pointers in one name */
+#define MAX_JUMPS    8		/* compression pointers in one name */
+#define SLOTS        4		/* rules that can vouch for one address and port at a time; a power of two */
+#define DNS_HDR      12
 #define NS_PER_S     1000000000ULL
+#define MIX          0x9e3779b97f4a7c15ULL
 
 /* Set by the agent when it loads the programs. */
 const volatile __u64 flow_idle_ns = 900 * NS_PER_S;	/* a silent flow is forgotten after this */
@@ -68,10 +75,11 @@ struct allow_key {
 	__u16 pad;
 };
 
+/* Several names can resolve to one address. Each rule that vouches for it has
+ * a slot, so that a rule that goes away takes only its own word along. */
 struct allow_val {
-	__u64 until;		/* bpf_ktime_get_ns() at which the address stops counting */
-	__u32 rule;		/* the rule whose name the address was learned for */
-	__u32 pad;
+	__u64 until[SLOTS];	/* bpf_ktime_get_ns() at which the slot stops counting; 0: empty */
+	__u32 rule[SLOTS];	/* the rule whose name the address was learned for */
 };
 
 struct flow_key {
@@ -88,15 +96,30 @@ struct flow_val {
 	__u32 rule;		/* the rule that passed its first packet */
 };
 
+/* A query is known by everything its answer has to repeat, so that two
+ * questions a client sends under one id each wait for their own answer. */
 struct query_key {
 	__u32 ifindex;
 	__be16 port;		/* the pod's source port */
 	__be16 id;
+	__u64 question;		/* a hash of the question's name, type and class */
+};
+
+struct query_val {
+	__u64 asked;		/* bpf_ktime_get_ns() at which the query left */
+	__be32 resolver;	/* where it went */
+	__u32 pad;
 };
 
 struct cidr_key {
 	__u32 prefixlen;
 	__be32 addr;
+};
+
+/* The pod an interface's entries belong to, as the agent names it. The
+ * programs do not read it: it is here so that it lives and dies with the maps. */
+struct owner_val {
+	__u8 id[16];
 };
 
 enum counter {
@@ -112,9 +135,10 @@ enum counter {
 	C_DNS_DENIED,		/* addresses refused: in a denied range */
 	C_DNS_UNSOLICITED,	/* answers no query of this pod asked for */
 	C_DNS_TRUNCATED,	/* answers with the TC flag: the client asks again over TCP, unseen */
-	C_DNS_UNPARSED,		/* answers this parser gives up on */
+	C_DNS_UNPARSED,		/* answers this parser gives up on: nothing is learned from them */
 	C_DNS_HAIRPIN,		/* answers that came from the pod itself, ignored */
 	C_SPOOFED,		/* packets a pod sent from port 53 in a resolver's name, dropped */
+	C_DNS_UNRELATED,	/* records that belong to neither the question nor an alias of it, ignored */
 	C_MAX,
 };
 
@@ -127,8 +151,9 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_names SEC(".maps");
 
-/* Addresses learned from DNS answers. A rule that goes away takes its entries
- * here and in fqdn_flows with it: the agent deletes them by the rule's number. */
+/* Addresses learned from DNS answers. A rule that goes away takes its slots
+ * here and its flows in fqdn_flows with it: the agent removes them by the
+ * rule's number. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 65536);
@@ -137,7 +162,7 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_allowed SEC(".maps");
 
-/* Flows these programs passed; the value is when a packet was last seen. */
+/* Flows these programs passed. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 65536);
@@ -146,12 +171,12 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_flows SEC(".maps");
 
-/* DNS queries waiting for their answer; the value is when the query left. */
+/* DNS queries waiting for their answer. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
 	__type(key, struct query_key);
-	__type(value, __u64);
+	__type(value, struct query_val);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_queries SEC(".maps");
 
@@ -175,6 +200,15 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_denied SEC(".maps");
 
+/* Whose entries an interface's are. Written and read by the agent alone. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, struct owner_val);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} fqdn_owners SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, C_MAX);
@@ -183,12 +217,83 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_counters SEC(".maps");
 
+/* What reading one DNS message needs: more than a program's stack holds. A
+ * tcx program is not interrupted by another on its CPU, so one per CPU does. */
+struct dns_work {
+	/* The message. */
+	__u32 base;		/* where it starts in the packet */
+	__u32 limit;		/* its length, by the UDP header */
+
+	/* The name being walked. Offsets are in the message. */
+	__u32 pos;		/* where the walk stands */
+	__u32 end;		/* just past the name where it was written; 0 until known */
+	__u32 len;		/* its length in wire format so far, without the root */
+	__u32 jumps;		/* compression pointers followed */
+	__u32 labels;
+	__u32 ok;		/* the root was reached */
+	__u64 hash;		/* of its labels, in lower case */
+	__u64 label[NAME_LEN / 8];
+	__u8 starts[MAX_QLABELS];	/* where each of its first labels begins in the name */
+
+	/* The question. */
+	__u64 qname;		/* the hash of its name */
+	__u64 question;		/* and of name, type and class */
+	__u32 qlabels;
+	__u32 qlen;		/* its name's length with the root */
+	__be16 qtype;
+	__be16 qclass;
+	struct name_key nk;
+
+	/* The answer. */
+	__u64 now;
+	__u32 ifindex;
+	__u32 rule;
+	__u32 off;		/* the next record */
+	__u32 bad;		/* a record could not be read */
+	__u32 links;		/* names in chain */
+	__u32 addrs;		/* addresses in addr */
+	__u64 chain[MAX_CHAIN];	/* hashes of the question's name and of the aliases that lead from it */
+	__be32 addr[MAX_ANSWERS];
+	__u32 ttl[MAX_ANSWERS];
+	__be16 ports[MAX_PORTS];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct dns_work);
+} fqdn_work SEC(".maps");
+
+/* What a bpf_loop callback is handed. */
+struct loop_arg {
+	struct __sk_buff *skb;
+	struct dns_work *w;
+};
+
+struct dns_hdr {
+	__be16 id, flags, qd, an, ns, ar;
+};
+
+struct dns_rr {
+	__be16 type, class;
+	__be32 ttl;
+	__be16 rdlen;
+} __attribute__((packed));
+
 static __always_inline void count(__u32 idx)
 {
 	__u64 *v = bpf_map_lookup_elem(&fqdn_counters, &idx);
 
 	if (v)
 		(*v)++;
+}
+
+static __always_inline struct dns_work *work(void)
+{
+	__u32 zero = 0;
+
+	return bpf_map_lookup_elem(&fqdn_work, &zero);
 }
 
 /* A flow lives while its packets keep coming, and only briefly once either
@@ -213,34 +318,142 @@ static __always_inline __u64 lower8(__u64 x)
 	return x | (upper >> 2);
 }
 
-/* The rule for the question's name, or for the longest wildcard that covers it.
- * The name starts at qoff in the packet and is total bytes long with its
- * terminator; starts[i] is where label i begins. Each candidate is read from
- * the packet in one piece: a loop over its bytes costs the verifier too much. */
-static __always_inline struct name_val *find_rule(struct __sk_buff *skb, __u32 qoff,
-						  const __u8 *starts, __u32 labels, __u32 total)
+/* One step of a name: a label, a compression pointer, or the root that ends
+ * it. A loop over a name's bytes costs the verifier more than it allows, so
+ * bpf_loop calls this once a step and each label is read in one piece. */
+static long walk_step(__u64 step, void *arg)
 {
+	struct loop_arg *a = arg;
+	struct dns_work *w = a->w;
+	__u32 pos = w->pos, n, target, i;
+	__u64 h;
+	__u8 b[2];
+
+	if (pos + 1 > w->limit || bpf_skb_load_bytes(a->skb, w->base + pos, b, 1) < 0)
+		return 1;
+	n = b[0];
+	if (!n) {
+		if (!w->end)
+			w->end = pos + 1;
+		w->ok = 1;
+		return 1;
+	}
+	if ((n & 0xc0) == 0xc0) {
+		if (pos + 2 > w->limit || bpf_skb_load_bytes(a->skb, w->base + pos, b, 2) < 0)
+			return 1;
+		target = ((n & 0x3f) << 8) | b[1];
+		/* Only backwards and never into the header, so no walk goes round. */
+		if (target < DNS_HDR || target >= pos || ++w->jumps > MAX_JUMPS)
+			return 1;
+		if (!w->end)
+			w->end = pos + 2;
+		w->pos = target;
+		return 0;
+	}
+	barrier_var(n);
+	if (n < 1 || n > 63 || pos + 1 + n > w->limit || w->len + 1 + n > 254)
+		return 1;
+	if (w->labels < MAX_QLABELS)
+		w->starts[w->labels & (MAX_QLABELS - 1)] = w->len;
+	w->labels++;
+	w->len += 1 + n;
+	for (i = 0; i < NAME_LEN / 8; i++)
+		w->label[i] = 0;
+	if (bpf_skb_load_bytes(a->skb, w->base + pos + 1, w->label, n) < 0)
+		return 1;
+	h = (w->hash ^ n) * MIX;
+	for (i = 0; i < NAME_LEN / 8; i++) {
+		h = (h ^ lower8(w->label[i])) * MIX;
+		h ^= h >> 29;
+	}
+	w->hash = h;
+	w->pos = pos + 1 + n;
+	return 0;
+}
+
+/* Walks the name at from, through its compression pointers. Afterwards w->ok
+ * says whether it is a whole name, w->hash is the same for the same name
+ * however it was written, and w->end is where the message goes on. */
+static __always_inline void walk(struct __sk_buff *skb, struct dns_work *w, __u32 from)
+{
+	struct loop_arg a = { .skb = skb, .w = w };
+
+	w->pos = from;
+	w->end = 0;
+	w->len = 0;
+	w->jumps = 0;
+	w->labels = 0;
+	w->ok = 0;
+	w->hash = MIX;
+	bpf_loop(MAX_STEPS, walk_step, &a, 0);
+}
+
+/* Reads the one question of a message. Its name is written out, as nothing
+ * comes before it that a pointer could lead to. */
+static __always_inline int question(struct __sk_buff *skb, struct dns_work *w)
+{
+	struct {
+		__be16 type, class;
+	} q;
+
+	walk(skb, w, DNS_HDR);
+	if (!w->ok || w->jumps || !w->labels)
+		return -1;
+	if (w->end + sizeof(q) > w->limit || bpf_skb_load_bytes(skb, w->base + w->end, &q, sizeof(q)) < 0)
+		return -1;
+	w->qname = w->hash;
+	w->question = (w->hash ^ ((__u64)q.type << 16 | q.class)) * MIX;
+	w->qlabels = w->labels;
+	w->qlen = w->len + 1;
+	w->qtype = q.type;
+	w->qclass = q.class;
+	w->off = w->end + sizeof(q);
+	return 0;
+}
+
+/* Where the DNS message of a UDP datagram is. A datagram that came in pieces
+ * or is shorter than it says teaches nothing. */
+static __always_inline int dns_message(struct __sk_buff *skb, const struct iphdr *ip,
+				       const struct udphdr *udp, __u32 l4, struct dns_work *w)
+{
+	__u32 len = bpf_ntohs(udp->len);
+
+	if (ip->frag_off & bpf_htons(0x3fff))
+		return 0;
+	if (len < sizeof(*udp) + DNS_HDR || bpf_ntohs(ip->tot_len) < ip->ihl * 4 + len || l4 + len > skb->len)
+		return 0;
+	w->base = l4 + sizeof(*udp);
+	w->limit = len - sizeof(*udp);
+	return 1;
+}
+
+/* The rule for the question's name, or for the longest wildcard that covers
+ * it. Each candidate is read from the packet in one piece. */
+static __always_inline struct name_val *find_rule(struct __sk_buff *skb, struct dns_work *w)
+{
+	__u32 labels = w->qlabels, total = w->qlen;
 	struct name_val *nv;
 	__u32 i, j, start, len;
 
+	w->nk.ifindex = skb->ifindex;
 	for (i = 0; i < MAX_QLABELS; i++) {
-		struct name_key nk = { .ifindex = skb->ifindex, .wildcard = i ? 1 : 0 };
-		__u64 w[NAME_LEN / 8] = {};
-
 		/* A wildcard stands for at least one label and is never a top-level domain alone. */
 		if (i && i + 1 >= labels)
 			return 0;
-		start = starts[i];
+		start = w->starts[i];
 		len = total - start;
 		barrier_var(len);
 		if (len < 2 || len > NAME_LEN)
 			continue;
-		if (bpf_skb_load_bytes(skb, qoff + start, w, len) < 0)
+		for (j = 0; j < NAME_LEN / 8; j++)
+			w->label[j] = 0;
+		if (bpf_skb_load_bytes(skb, w->base + DNS_HDR + start, w->label, len) < 0)
 			return 0;
 		for (j = 0; j < NAME_LEN / 8; j++)
-			w[j] = lower8(w[j]);
-		__builtin_memcpy(nk.name, w, NAME_LEN);
-		nv = bpf_map_lookup_elem(&fqdn_names, &nk);
+			w->label[j] = lower8(w->label[j]);
+		__builtin_memcpy(w->nk.name, w->label, NAME_LEN);
+		w->nk.wildcard = i ? 1 : 0;
+		nv = bpf_map_lookup_elem(&fqdn_names, &w->nk);
 		if (nv) {
 			if (i)
 				count(C_DNS_WILDCARD);
@@ -250,33 +463,175 @@ static __always_inline struct name_val *find_rule(struct __sk_buff *skb, __u32 q
 	return 0;
 }
 
-static __always_inline void learn_dns(struct __sk_buff *skb, __u32 off, __be16 pod_port, __u64 now)
+/* One record of the answer section. An address counts when its record's owner
+ * is the question's name or an alias that leads from it; what else an answer
+ * holds is not what was asked for. */
+static long read_record(__u64 idx, void *arg)
 {
-	struct { __be16 id, flags, qd, an, ns, ar; } h;
-	struct { __be16 type, class; } q;
-	struct query_key qk = { .ifindex = skb->ifindex, .port = pod_port };
-	__u8 starts[MAX_QLABELS] = {};
-	__be16 ports[MAX_PORTS];
-	struct name_val *nv;
-	__u32 i, pos = 0, labels = 0, total = 0, rule;
-	__u16 flags, an;
-	__u64 *asked;
-	__u8 c;
+	struct loop_arg *a = arg;
+	struct dns_work *w = a->w;
+	struct dns_rr rr;
+	__u32 rd, rdlen, i, n, related = 0;
+	__u64 owner;
 
-	if (bpf_skb_load_bytes(skb, off, &h, sizeof(h)) < 0)
+	w->bad = 1;	/* until the record has been read whole */
+	walk(a->skb, w, w->off);
+	if (!w->ok)
+		return 1;
+	owner = w->hash;
+	rd = w->end + sizeof(rr);
+	if (rd > w->limit || bpf_skb_load_bytes(a->skb, w->base + w->end, &rr, sizeof(rr)) < 0)
+		return 1;
+	rdlen = bpf_ntohs(rr.rdlen);
+	if (rd + rdlen > w->limit)
+		return 1;
+	w->off = rd + rdlen;
+
+	for (i = 0; i < MAX_CHAIN; i++)
+		if (i < w->links && w->chain[i] == owner)
+			related = 1;
+
+	if (rr.class == bpf_htons(1) && rr.type == bpf_htons(5)) {	/* CNAME */
+		walk(a->skb, w, rd);
+		if (!w->ok || w->end != rd + rdlen)
+			return 1;
+		w->bad = 0;
+		if (!related) {
+			count(C_DNS_UNRELATED);
+			return 0;
+		}
+		n = w->links;
+		if (n < MAX_CHAIN) {
+			w->chain[n & (MAX_CHAIN - 1)] = w->hash;
+			w->links = n + 1;
+		}
+		return 0;
+	}
+	if (rr.class == bpf_htons(1) && rr.type == bpf_htons(1)) {	/* A */
+		if (rdlen != 4)
+			return 1;
+		w->bad = 0;
+		if (!related) {
+			count(C_DNS_UNRELATED);
+			return 0;
+		}
+		n = w->addrs;
+		if (n < MAX_ANSWERS) {
+			if (bpf_skb_load_bytes(a->skb, w->base + rd, &w->addr[n & (MAX_ANSWERS - 1)], 4) < 0) {
+				w->bad = 1;
+				return 1;
+			}
+			w->ttl[n & (MAX_ANSWERS - 1)] = bpf_ntohl(rr.ttl);
+			w->addrs = n + 1;
+		}
+		return 0;
+	}
+	w->bad = 0;
+	return 0;
+}
+
+/* Gives a rule its slot of an address that is already known. */
+static __always_inline void vouch(struct allow_val *av, __u32 rule, __u64 until)
+{
+	__u64 least = ~0ULL;
+	__u32 i, victim = 0;
+
+	for (i = 0; i < SLOTS; i++) {
+		if (av->until[i] && av->rule[i] == rule) {
+			/* An earlier answer's promise holds as long as it said. */
+			if (av->until[i] < until)
+				av->until[i] = until;
+			return;
+		}
+		if (av->until[i] < least) {
+			least = av->until[i];
+			victim = i;
+		}
+	}
+	/* An empty slot, or else the one that would have run out first. */
+	av->until[victim & (SLOTS - 1)] = until;
+	av->rule[victim & (SLOTS - 1)] = rule;
+}
+
+/* Stores one address of an answer that was read whole. */
+static long keep_address(__u64 idx, void *arg)
+{
+	struct loop_arg *a = arg;
+	struct dns_work *w = a->w;
+	struct allow_key ak = { .ifindex = w->ifindex };
+	struct cidr_key ck = { .prefixlen = 32 };
+	struct allow_val *av, fresh = {};
+	__u64 until;
+	__u32 i, hold;
+	__u8 *deny;
+
+	if (idx >= w->addrs)
+		return 1;
+	ak.addr = w->addr[idx & (MAX_ANSWERS - 1)];
+	ck.addr = ak.addr;
+	deny = bpf_map_lookup_elem(&fqdn_denied, &ck);
+	if (deny && *deny) {
+		count(C_DNS_DENIED);
+		return 0;
+	}
+	hold = w->ttl[idx & (MAX_ANSWERS - 1)];
+	if (hold & 0x80000000)	/* RFC 2181, section 8: such a TTL is zero */
+		hold = 0;
+	if (hold < min_hold_s)
+		hold = min_hold_s;
+	if (hold > max_hold_s)
+		hold = max_hold_s;
+	until = w->now + hold * NS_PER_S;
+	fresh.until[0] = until;
+	fresh.rule[0] = w->rule;
+	for (i = 0; i < MAX_PORTS; i++) {
+		if (!w->ports[i])
+			break;
+		ak.port = w->ports[i];
+		av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
+		if (av)
+			vouch(av, w->rule, until);
+		else
+			bpf_map_update_elem(&fqdn_allowed, &ak, &fresh, BPF_ANY);
+	}
+	count(C_DNS_ADDRS);
+	return 0;
+}
+
+/* Reads an answer from a trusted resolver. Nothing is stored before the whole
+ * answer section has been read. */
+static __always_inline void learn_dns(struct __sk_buff *skb, struct dns_work *w, __be16 pod_port,
+				      __be32 resolver, __u64 now)
+{
+	struct loop_arg a = { .skb = skb, .w = w };
+	struct query_key qk = { .ifindex = skb->ifindex, .port = pod_port };
+	struct query_val *asked;
+	struct name_val *nv;
+	struct dns_hdr h;
+	__u16 flags, an;
+
+	if (bpf_skb_load_bytes(skb, w->base, &h, sizeof(h)) < 0)
 		return;
 	flags = bpf_ntohs(h.flags);
 	if (!(flags & 0x8000))
 		return;
+	if (h.qd != bpf_htons(1) || question(skb, w) < 0) {
+		count(C_DNS_UNPARSED);
+		return;
+	}
 
-	/* Only the answer to a question this pod sent from this port. */
+	/* Only the answer to this question as this pod sent it from this port,
+	 * from the resolver it sent it to, and in time. */
 	qk.id = h.id;
+	qk.question = w->question;
 	asked = bpf_map_lookup_elem(&fqdn_queries, &qk);
-	if (!asked || now - *asked > query_wait_ns) {
+	if (!asked || now - asked->asked > query_wait_ns || asked->resolver != resolver) {
 		count(C_DNS_UNSOLICITED);
 		return;
 	}
-	bpf_map_delete_elem(&fqdn_queries, &qk);
+	/* A query is answered once: whoever takes it away has the answer. */
+	if (bpf_map_delete_elem(&fqdn_queries, &qk))
+		return;
 	count(C_DNS_ANSWERS);
 
 	if (flags & 0x0200) {
@@ -284,120 +639,65 @@ static __always_inline void learn_dns(struct __sk_buff *skb, __u32 off, __be16 p
 		return;
 	}
 	an = bpf_ntohs(h.an);
-	if ((flags & 0x000f) || h.qd != bpf_htons(1) || an == 0)
+	if ((flags & 0x000f) || !an)
 		return;
-	off += sizeof(h);
-
-	/* The question's name: where its labels begin and how long it is. */
-	for (i = 0; i <= MAX_QLABELS; i++) {
-		if (bpf_skb_load_bytes(skb, off + pos, &c, 1) < 0)
-			return;
-		if (c == 0) {
-			total = pos + 1;
-			break;
-		}
-		if (c > 63 || i == MAX_QLABELS)
-			goto unparsed;
-		starts[i] = pos;
-		labels = i + 1;
-		pos += 1 + c;
-		if (pos >= QNAME_LEN)
-			goto unparsed;
+	if (w->qtype != bpf_htons(1) || w->qclass != bpf_htons(1))
+		return;
+	if (w->qlabels > MAX_QLABELS) {
+		count(C_DNS_UNPARSED);
+		return;
 	}
-	if (!total || !labels)
-		goto unparsed;
 
-	if (bpf_skb_load_bytes(skb, off + total, &q, sizeof(q)) < 0)
-		return;
-	if (q.type != bpf_htons(1) || q.class != bpf_htons(1))
-		return;
-
-	if (total > QNAME_LEN)
-		goto unparsed;
-
-	nv = find_rule(skb, off, starts, labels, total);
+	nv = find_rule(skb, w);
 	if (!nv)
 		return;
 	count(C_DNS_MATCHED);
-	__builtin_memcpy(ports, nv->ports, sizeof(ports));
-	rule = nv->rule;
-	off += total + sizeof(q);
+	__builtin_memcpy(w->ports, nv->ports, sizeof(w->ports));
+	w->rule = nv->rule;
+	w->ifindex = skb->ifindex;
+	w->now = now;
+	w->chain[0] = w->qname;
+	w->links = 1;
+	w->addrs = 0;
+	w->bad = 0;
 
-	for (i = 0; i < MAX_ANSWERS; i++) {
-		struct { __be16 type, class; __be32 ttl; __be16 rdlen; } __attribute__((packed)) rr;
-		__u32 l, p, ok = 0;
-
-		if (i >= an)
-			break;
-		for (l = 0; l < MAX_LABELS; l++) {	/* the record's owner name */
-			if (bpf_skb_load_bytes(skb, off, &c, 1) < 0)
-				return;
-			if (c == 0) {
-				off += 1;
-				ok = 1;
-				break;
-			}
-			if ((c & 0xc0) == 0xc0) {
-				off += 2;
-				ok = 1;
-				break;
-			}
-			off += 1 + c;
-		}
-		if (!ok)
-			goto unparsed;
-		if (bpf_skb_load_bytes(skb, off, &rr, sizeof(rr)) < 0)
-			return;
-		off += sizeof(rr);
-		if (rr.type == bpf_htons(1) && rr.class == bpf_htons(1) && rr.rdlen == bpf_htons(4)) {
-			struct allow_key ak = { .ifindex = skb->ifindex };
-			struct cidr_key ck = { .prefixlen = 32 };
-			__u32 hold = bpf_ntohl(rr.ttl);
-			struct allow_val av = { .rule = rule };
-			__u8 *deny;
-
-			if (bpf_skb_load_bytes(skb, off, &ak.addr, 4) < 0)
-				return;
-			ck.addr = ak.addr;
-			deny = bpf_map_lookup_elem(&fqdn_denied, &ck);
-			if (deny && *deny) {
-				count(C_DNS_DENIED);
-			} else {
-				if (hold < min_hold_s)
-					hold = min_hold_s;
-				if (hold > max_hold_s)
-					hold = max_hold_s;
-				av.until = now + hold * NS_PER_S;
-				for (p = 0; p < MAX_PORTS; p++) {
-					if (!ports[p])
-						break;
-					ak.port = ports[p];
-					bpf_map_update_elem(&fqdn_allowed, &ak, &av, BPF_ANY);
-				}
-				count(C_DNS_ADDRS);
-			}
-		}
-		off += bpf_ntohs(rr.rdlen);
+	if (an > MAX_ANSWERS)
+		an = MAX_ANSWERS;
+	bpf_loop(an, read_record, &a, 0);
+	if (w->bad) {
+		count(C_DNS_UNPARSED);
+		return;
 	}
-	return;
-unparsed:
-	count(C_DNS_UNPARSED);
+	bpf_loop(MAX_ANSWERS, keep_address, &a, 0);
+}
+
+/* Makes sure the first len bytes of the packet can be read directly. The
+ * caller reads skb->data again afterwards. */
+static __always_inline void linear(struct __sk_buff *skb, __u32 len)
+{
+	if ((void *)(long)skb->data + len > (void *)(long)skb->data_end && skb->len >= len)
+		bpf_skb_pull_data(skb, len);
 }
 
 SEC("tcx/ingress")
 int fqdn_from_pod(struct __sk_buff *skb)
 {
-	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
-	struct ethhdr *eth = data;
-	struct iphdr *ip = (void *)(eth + 1);
+	void *data, *end;
+	struct ethhdr *eth;
+	struct iphdr *ip;
 	struct allow_key ak = {};
 	struct flow_key fk = {};
 	struct flow_val *f, fresh = {};
-	struct tcphdr *tcp;
 	struct allow_val *av;
-	__u64 now;
-	__u32 l4;
+	struct tcphdr *tcp;
+	__u64 now, until = 0;
+	__u32 l4, i;
 
+	linear(skb, sizeof(*eth) + sizeof(*ip));
+	data = (void *)(long)skb->data;
+	end = (void *)(long)skb->data_end;
+	eth = data;
+	ip = (void *)(eth + 1);
 	if ((void *)(ip + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP) || ip->ihl < 5)
 		return TCX_NEXT;
 	/* Later fragments carry no ports. */
@@ -406,10 +706,20 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	l4 = sizeof(*eth) + ip->ihl * 4;
 
 	if (ip->protocol == IPPROTO_UDP) {
-		struct udphdr *udp = (void *)ip + ip->ihl * 4;
 		struct query_key qk = { .ifindex = skb->ifindex };
+		struct query_val qv = {};
+		struct dns_work *w;
+		struct udphdr *udp;
+		struct dns_hdr h;
 		__be32 addr;
 
+		linear(skb, l4 + sizeof(*udp));
+		data = (void *)(long)skb->data;
+		end = (void *)(long)skb->data_end;
+		ip = data + sizeof(*eth);
+		if ((void *)(ip + 1) > end)
+			return TCX_NEXT;
+		udp = data + l4;
 		if ((void *)(udp + 1) > end)
 			return TCX_NEXT;
 		if (udp->source == bpf_htons(53)) {
@@ -426,17 +736,32 @@ int fqdn_from_pod(struct __sk_buff *skb)
 		addr = ip->daddr;
 		if (!bpf_map_lookup_elem(&fqdn_resolvers, &addr))
 			return TCX_NEXT;
-		qk.port = udp->source;
-		if (bpf_skb_load_bytes(skb, l4 + sizeof(*udp), &qk.id, sizeof(qk.id)) < 0)
+		w = work();
+		if (!w || !dns_message(skb, ip, udp, l4, w))
 			return TCX_NEXT;
-		now = bpf_ktime_get_ns();
-		bpf_map_update_elem(&fqdn_queries, &qk, &now, BPF_ANY);
+		qk.port = udp->source;
+		qv.resolver = addr;
+		/* A standard query with one question. Anything else has no answer to learn from. */
+		if (bpf_skb_load_bytes(skb, w->base, &h, sizeof(h)) < 0)
+			return TCX_NEXT;
+		if ((h.flags & bpf_htons(0xf800)) || h.qd != bpf_htons(1) || question(skb, w) < 0)
+			return TCX_NEXT;
+		qk.id = h.id;
+		qk.question = w->question;
+		qv.asked = bpf_ktime_get_ns();
+		bpf_map_update_elem(&fqdn_queries, &qk, &qv, BPF_ANY);
 		count(C_DNS_QUERIES);
 		return TCX_NEXT;
 	}
 	if (ip->protocol != IPPROTO_TCP)
 		return TCX_NEXT;
-	tcp = (void *)ip + ip->ihl * 4;
+	linear(skb, l4 + sizeof(*tcp));
+	data = (void *)(long)skb->data;
+	end = (void *)(long)skb->data_end;
+	ip = data + sizeof(*eth);
+	if ((void *)(ip + 1) > end)
+		return TCX_NEXT;
+	tcp = data + l4;
 	if ((void *)(tcp + 1) > end)
 		return TCX_NEXT;
 
@@ -458,9 +783,17 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	ak.addr = ip->daddr;
 	ak.port = tcp->dest;
 	av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
-	if (!av || av->until < now)
+	if (!av)
 		return TCX_NEXT;
-	fresh.rule = av->rule;
+	/* The rule whose word lasts longest is the one the flow goes by. */
+	for (i = 0; i < SLOTS; i++) {
+		if (av->until[i] > until) {
+			until = av->until[i];
+			fresh.rule = av->rule[i];
+		}
+	}
+	if (until < now)
+		return TCX_NEXT;
 	touch(&fresh, tcp, now);
 	bpf_map_update_elem(&fqdn_flows, &fk, &fresh, BPF_ANY);
 	count(tcp->syn && !tcp->ack ? C_OUT_NEW : C_OUT_RESUMED);
@@ -470,13 +803,18 @@ int fqdn_from_pod(struct __sk_buff *skb)
 SEC("tcx/egress")
 int fqdn_to_pod(struct __sk_buff *skb)
 {
-	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
-	struct ethhdr *eth = data;
-	struct iphdr *ip = (void *)(eth + 1);
+	void *data, *end;
+	struct ethhdr *eth;
+	struct iphdr *ip;
 	struct flow_val *f;
 	__u64 now;
 	__u32 l4;
 
+	linear(skb, sizeof(*eth) + sizeof(*ip));
+	data = (void *)(long)skb->data;
+	end = (void *)(long)skb->data_end;
+	eth = data;
+	ip = (void *)(eth + 1);
 	if ((void *)(ip + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP) || ip->ihl < 5)
 		return TCX_NEXT;
 	if (ip->frag_off & bpf_htons(0x1fff))
@@ -484,10 +822,21 @@ int fqdn_to_pod(struct __sk_buff *skb)
 	l4 = sizeof(*eth) + ip->ihl * 4;
 
 	if (ip->protocol == IPPROTO_TCP) {
-		struct tcphdr *tcp = (void *)ip + ip->ihl * 4;
 		struct flow_key fk = {};
+		struct tcphdr *tcp;
 
+		linear(skb, l4 + sizeof(*tcp));
+		data = (void *)(long)skb->data;
+		end = (void *)(long)skb->data_end;
+		ip = data + sizeof(*eth);
+		if ((void *)(ip + 1) > end)
+			return TCX_NEXT;
+		tcp = data + l4;
 		if ((void *)(tcp + 1) > end)
+			return TCX_NEXT;
+		/* A flow here is one the pod began. A SYN from the other side begins
+		 * another, whatever its ports: the policy engine judges it. */
+		if (tcp->syn && !tcp->ack)
 			return TCX_NEXT;
 		now = bpf_ktime_get_ns();
 		fk.ifindex = skb->ifindex;
@@ -502,11 +851,21 @@ int fqdn_to_pod(struct __sk_buff *skb)
 			return TCX_PASS;
 		}
 	} else if (ip->protocol == IPPROTO_UDP) {
-		struct udphdr *udp = (void *)ip + ip->ihl * 4;
-		__be32 resolver = ip->saddr;
+		struct dns_work *w;
+		struct udphdr *udp;
+		__be32 resolver;
+		__be16 port;
 
+		linear(skb, l4 + sizeof(*udp));
+		data = (void *)(long)skb->data;
+		end = (void *)(long)skb->data_end;
+		ip = data + sizeof(*eth);
+		if ((void *)(ip + 1) > end)
+			return TCX_NEXT;
+		udp = data + l4;
 		if ((void *)(udp + 1) > end || udp->source != bpf_htons(53))
 			return TCX_NEXT;
+		resolver = ip->saddr;
 		if (!bpf_map_lookup_elem(&fqdn_resolvers, &resolver))
 			return TCX_NEXT;
 		/* What the pod sent and the host turned around is not a resolver's word. */
@@ -514,7 +873,15 @@ int fqdn_to_pod(struct __sk_buff *skb)
 			count(C_DNS_HAIRPIN);
 			return TCX_NEXT;
 		}
-		learn_dns(skb, l4 + sizeof(*udp), udp->dest, bpf_ktime_get_ns());
+		w = work();
+		if (!w)
+			return TCX_NEXT;
+		if (!dns_message(skb, ip, udp, l4, w)) {
+			count(C_DNS_UNPARSED);
+			return TCX_NEXT;
+		}
+		port = udp->dest;
+		learn_dns(skb, w, port, resolver, bpf_ktime_get_ns());
 	}
 	return TCX_NEXT;
 }

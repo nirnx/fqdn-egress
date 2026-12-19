@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -30,17 +31,42 @@ type plane struct {
 	mu       sync.Mutex
 	attached map[int]bool
 	names    map[uint32]policy.Rules
+	owners   map[uint32][16]byte
 	purged   []uint32
 	live     func(uint32) bool
+	// noAttach makes Attach fail, as when the kernel refuses a program.
+	noAttach error
 }
 
-func newPlane() *plane { return &plane{attached: map[int]bool{}, names: map[uint32]policy.Rules{}} }
+func newPlane() *plane {
+	return &plane{attached: map[int]bool{}, names: map[uint32]policy.Rules{}, owners: map[uint32][16]byte{}}
+}
 
 func (p *plane) Attach(ifindex int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.noAttach != nil {
+		return p.noAttach
+	}
 	p.attached[ifindex] = true
 	return nil
+}
+
+// Claim keeps what an interface holds only for the owner it has on record, as the real one does.
+func (p *plane) Claim(ifindex uint32, owner [16]byte) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	have, known := p.owners[ifindex]
+	if known && have == owner {
+		return false, nil
+	}
+	purged := known || len(p.names[ifindex]) > 0
+	if purged {
+		delete(p.names, ifindex)
+		p.purged = append(p.purged, ifindex)
+	}
+	p.owners[ifindex] = owner
+	return purged, nil
 }
 
 func (p *plane) Detach(ifindex int) error {
@@ -71,6 +97,7 @@ func (p *plane) Purge(ifindex uint32) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.names, ifindex)
+	delete(p.owners, ifindex)
 	p.purged = append(p.purged, ifindex)
 	return nil
 }
@@ -101,8 +128,9 @@ func (p *plane) PruneGenerations() error { return nil }
 func (p *plane) Counters() (map[string]uint64, error) {
 	return map[string]uint64{"dns_queries": 3}, nil
 }
-func (p *plane) Addresses(uint32) ([]datapath.Address, error) { return nil, nil }
-func (p *plane) Flows(uint32) (int, error)                    { return 0, nil }
+func (p *plane) Snapshot() (datapath.Snapshot, error) {
+	return datapath.Snapshot{Flows: map[uint32]int{11: 7}}, nil
+}
 func (p *plane) Rules(ifindex uint32) map[string][]uint16 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -123,11 +151,16 @@ func (p *plane) has(ifindex int) (attached bool, names int) {
 type wires struct {
 	mu    sync.Mutex
 	links map[string]Link
+	// broken makes Find fail, as when the host's interfaces cannot be listed.
+	broken error
 }
 
 func (w *wires) Find(namespace, name string, _ netip.Addr) (Link, bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.broken != nil {
+		return Link{}, false, w.broken
+	}
 	l, ok := w.links[namespace+"/"+name]
 	return l, ok, nil
 }
@@ -325,6 +358,13 @@ func TestHostNetworkPodIsTold(t *testing.T) {
 		t.Errorf("a second event: %q", e)
 	default:
 	}
+	// The pod goes, and so does what the agent remembers of having told it.
+	if _, err := f.a.Reconcile("shop/web-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.a.told) != 0 {
+		t.Errorf("warnings are remembered for pods that are gone: %v", f.a.told)
+	}
 }
 
 func TestSweep(t *testing.T) {
@@ -356,9 +396,130 @@ func TestSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Pods) != 1 || st.Pods[0].Pod != "shop/web-1" || len(st.Pods[0].Rules) != 2 || st.Counters["dns_queries"] != 3 {
+	if len(st.Pods) != 1 || st.Pods[0].Pod != "shop/web-1" || len(st.Pods[0].Rules) != 2 || st.Pods[0].Flows != 7 || st.Counters["dns_queries"] != 3 {
 		t.Errorf("status: %+v", st)
 	}
+}
+
+// An agent that starts finds what its predecessor left in the maps, by interface. It keeps
+// that for the pod that had the interface, and for no other.
+func TestWhatAnEarlierRunLeft(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-0", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-0", 11)
+	f.reconcile(web)
+
+	// The same pod, a new agent: nothing is forgotten.
+	again := New(quiet(), f.plane, f.wires, f.events, nil)
+	again.SetPolicy(policyObject(t, webPolicy))
+	if _, err := again.Reconcile("shop/web-0", web); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.plane.purged) != 0 {
+		t.Fatalf("a pod's own entries were forgotten when the agent restarted: %v", f.plane.purged)
+	}
+	f.want(11, true, 2)
+
+	// While a third agent was not running the pod was replaced, and the next one has the
+	// interface: it starts with nothing of the first.
+	third := New(quiet(), f.plane, f.wires, f.events, nil)
+	third.SetPolicy(policyObject(t, webPolicy))
+	next := pod("shop", "web-0", "u2", map[string]string{"app": "web"})
+	if _, err := third.Reconcile("shop/web-0", next); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.plane.purged) != 1 || f.plane.purged[0] != 11 {
+		t.Errorf("purged %v, want [11]: the entries of the pod before", f.plane.purged)
+	}
+	f.want(11, true, 2)
+}
+
+// One interface, one pod: a record of an earlier pod on the same interface neither shares
+// it nor takes it away when that pod's end is finally heard of.
+func TestAnInterfaceHasOnePod(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	old := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-1", 11)
+	f.reconcile(old)
+
+	young := pod("shop", "web-2", "u2", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-2", 11)
+	f.reconcile(young)
+	if len(f.plane.purged) != 1 || f.plane.purged[0] != 11 {
+		t.Fatalf("purged %v, want [11]: the new pod must not inherit", f.plane.purged)
+	}
+	f.want(11, true, 2)
+
+	// The old pod's deletion arrives late.
+	if _, err := f.a.Reconcile("shop/web-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.want(11, true, 2)
+	if len(f.plane.purged) != 1 {
+		t.Errorf("the late end of the old pod purged the new pod's interface: %v", f.plane.purged)
+	}
+	if key, ok := f.a.podOf(11); !ok || key != "shop/web-2" {
+		t.Errorf("interface 11 belongs to %q", key)
+	}
+}
+
+// A permission that was taken away does not wait for an interface that cannot be found.
+func TestRevokesThoughTheInterfaceCannotBeFound(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-1", 11)
+	f.reconcile(web)
+	f.want(11, true, 2)
+
+	f.wires.broken = errors.New("netlink is having a day")
+	f.a.SetPolicy(policyObject(t, strings.Replace(webPolicy, `"api.example.com", `, "", 1)))
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error though the interface could not be looked for")
+	}
+	f.want(11, true, 1)
+}
+
+// What was written before the programs could not be attached is on record, so it goes when
+// the pod's rules do.
+func TestNothingIsLeftWhenAttachingFails(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-1", 11)
+	f.plane.noAttach = errors.New("the verifier said no")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error though the programs could not be attached")
+	}
+	f.want(11, false, 2)
+	if _, attached := f.a.linkOf("shop/web-1"); attached {
+		t.Error("a pod without programs counts as attached")
+	}
+	f.a.DeletePolicy("shop", "web")
+	f.reconcile(web)
+	f.want(11, false, 0)
+	if len(f.plane.purged) != 1 {
+		t.Errorf("purged %v, want the interface whose rules were written", f.plane.purged)
+	}
+}
+
+func TestReplacePolicies(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-1", 11)
+	f.reconcile(web)
+	f.want(11, true, 2)
+	// The policies can no longer be read and the agent was told not to go on trusting them.
+	f.a.ReplacePolicies(nil)
+	f.reconcile(web)
+	f.want(11, false, 0)
+	// They can be read again.
+	f.a.ReplacePolicies([]*unstructured.Unstructured{policyObject(t, webPolicy)})
+	f.reconcile(web)
+	f.want(11, true, 2)
 }
 
 // TestStart runs the whole loop against made-up API servers.
@@ -408,4 +569,46 @@ func TestStart(t *testing.T) {
 		b, _ := f.plane.has(12)
 		return !a && !b
 	})
+
+	cancel()
+	stopped := make(chan struct{})
+	go func() { r.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the agent did not stop working when its context ended")
+	}
+}
+
+// An agent is ready once nothing is failing, not merely once it has tried.
+func TestReadyOnlyWhenNothingFails(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	f.plane.noAttach = errors.New("the verifier said no")
+	kube := kubefake.NewSimpleClientset(pod("shop", "web-1", "u1", map[string]string{"app": "web"}))
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{policy.GVR: "FQDNEgressPolicyList"}, policyObject(t, webPolicy))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: 50 * time.Millisecond, Kube: kube, Dynamic: dyn, Log: quiet()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if r.Ready() {
+		t.Fatal("ready with a pod whose programs could not be attached")
+	}
+	f.plane.mu.Lock()
+	f.plane.noAttach = nil
+	f.plane.mu.Unlock()
+	deadline := time.Now().Add(10 * time.Second)
+	for !r.Ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("never ready after the failure went away")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if attached, _ := f.plane.has(11); !attached {
+		t.Error("ready without the pod attached")
+	}
 }

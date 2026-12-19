@@ -11,6 +11,11 @@ import (
 // terminator: NAME_LEN in bpf/fqdn_egress.c.
 const WireLen = 64
 
+// MaxLabels is how many labels the programs read of a question: MAX_QLABELS in
+// bpf/fqdn_egress.c. A name may have that many, and a wildcard's suffix one fewer, because
+// what it stands for is at least one more.
+const MaxLabels = 16
+
 // Pattern is one entry of a policy's fqdns: a name, or with Wildcard every name below it.
 type Pattern struct {
 	// Name is in lower case with no trailing dot. For a wildcard it is what follows "*.".
@@ -32,6 +37,9 @@ func Parse(s string) (Pattern, error) {
 	if len(labels) < 2 {
 		return Pattern{}, fmt.Errorf("%q: a name needs at least two labels", s)
 	}
+	if most := MaxLabels - btoi(p.Wildcard); len(labels) > most {
+		return Pattern{}, fmt.Errorf("%q: more than %d labels", s, most)
+	}
 	wire := 1
 	for _, l := range labels {
 		if err := checkLabel(l); err != nil {
@@ -43,6 +51,13 @@ func Parse(s string) (Pattern, error) {
 		return Pattern{}, fmt.Errorf("%q: longer than %d bytes in wire format; a wildcard on its parent covers it", s, WireLen)
 	}
 	return p, nil
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func checkLabel(l string) error {

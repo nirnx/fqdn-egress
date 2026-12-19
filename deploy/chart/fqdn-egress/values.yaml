@@ -22,16 +22,23 @@ deniedCIDRs: []
 # Exceptions inside the denied ranges, for instance the subnets that hold VPC endpoints.
 allowedCIDRs: []
 
-# The AWS VPC CNI's prefix of pods' host interfaces (AWS_VPC_K8S_CNI_VETHPREFIX). With it the
-# agent finds a pod's interface by name before the pod has an address. Empty: only by the
-# host's route to the pod's address.
+# The AWS VPC CNI's prefix of pods' host interfaces (AWS_VPC_K8S_CNI_VETHPREFIX). The agent
+# finds a pod's interface by its name, before the pod has an address.
 vethPrefix: eni
+
+# For how long the policies that were last read stay in force while the API cannot be asked
+# for them (no API server, no permission, no CRD). 0: for as long as it takes, which is what
+# other network agents do: pods keep what they had. With a time, no pod has rules after it
+# until the policies can be read again: nothing stays allowed on the word of policies that
+# may be gone, at the price of every covered pod losing its egress in a long API outage.
+stalePoliciesAfter: 0s
 
 # The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.
 bpffs: /sys/fs/bpf
 
-# /metrics, /healthz, /readyz and /status, on the node's own addresses (the agent is on the
-# host's network).
+# /metrics, /healthz and /readyz, on the node's own addresses (the agent is on the host's
+# network), and /status for callers on the node itself. No other port of the kind may be in
+# use on the nodes.
 port: 9647
 logLevel: info
 # How often every pod is gone over again and expired entries are collected.
@@ -58,8 +65,9 @@ limits:
 extraArgs: []
 
 # true: instead of the agent, every node runs `fqdn-egress cleanup`, which takes the programs
-# off all interfaces and deletes the maps. Set it and upgrade before uninstalling the chart;
-# an uninstall alone leaves the programs in place until the nodes are replaced.
+# off all interfaces and deletes the maps. Set it, upgrade, wait for the rollout to finish
+# (a pod is ready when its node is clean), then uninstall the chart; an uninstall alone
+# leaves the programs in place until the nodes are replaced.
 cleanup: false
 
 resources:

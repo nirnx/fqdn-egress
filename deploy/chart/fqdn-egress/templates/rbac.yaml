@@ -24,7 +24,8 @@ rules:
   - apiGroups: [fqdn-egress.nirnx.github.io]
     resources: [fqdnegresspolicies]
     verbs: [get, list, watch]
-  # A warning on a pod whose policy cannot be put in force as written.
+  # A warning on a pod whose policy cannot be put in force as written, and on a policy
+  # that cannot be read.
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]

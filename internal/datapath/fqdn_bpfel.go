@@ -23,15 +23,48 @@ type fqdnAllowKey struct {
 
 type fqdnAllowVal struct {
 	_     structs.HostLayout
-	Until uint64
-	Rule  uint32
-	Pad   uint32
+	Until [4]uint64
+	Rule  [4]uint32
 }
 
 type fqdnCidrKey struct {
 	_         structs.HostLayout
 	Prefixlen uint32
 	Addr      uint32
+}
+
+type fqdnDnsWork struct {
+	_        structs.HostLayout
+	Base     uint32
+	Limit    uint32
+	Pos      uint32
+	End      uint32
+	Len      uint32
+	Jumps    uint32
+	Labels   uint32
+	Ok       uint32
+	Hash     uint64
+	Label    [8]uint64
+	Starts   [16]uint8
+	Qname    uint64
+	Question uint64
+	Qlabels  uint32
+	Qlen     uint32
+	Qtype    uint16
+	Qclass   uint16
+	Nk       fqdnNameKey
+	_        [4]byte
+	Now      uint64
+	Ifindex  uint32
+	Rule     uint32
+	Off      uint32
+	Bad      uint32
+	Links    uint32
+	Addrs    uint32
+	Chain    [8]uint64
+	Addr     [32]uint32
+	Ttl      [32]uint32
+	Ports    [8]uint16
 }
 
 type fqdnFlowKey struct {
@@ -64,11 +97,24 @@ type fqdnNameVal struct {
 	Ports [8]uint16
 }
 
+type fqdnOwnerVal struct {
+	_  structs.HostLayout
+	Id [16]uint8
+}
+
 type fqdnQueryKey struct {
-	_       structs.HostLayout
-	Ifindex uint32
-	Port    uint16
-	Id      uint16
+	_        structs.HostLayout
+	Ifindex  uint32
+	Port     uint16
+	Id       uint16
+	Question uint64
+}
+
+type fqdnQueryVal struct {
+	_        structs.HostLayout
+	Asked    uint64
+	Resolver uint32
+	Pad      uint32
 }
 
 // Names of all BPF objects in the ELF.
@@ -80,8 +126,10 @@ const (
 	fqdnMapFqdnDenied    = "fqdn_denied"
 	fqdnMapFqdnFlows     = "fqdn_flows"
 	fqdnMapFqdnNames     = "fqdn_names"
+	fqdnMapFqdnOwners    = "fqdn_owners"
 	fqdnMapFqdnQueries   = "fqdn_queries"
 	fqdnMapFqdnResolvers = "fqdn_resolvers"
+	fqdnMapFqdnWork      = "fqdn_work"
 	fqdnProgFqdnFromPod  = "fqdn_from_pod"
 	fqdnProgFqdnToPod    = "fqdn_to_pod"
 	fqdnVarFlowIdleNs    = "flow_idle_ns"
@@ -146,8 +194,10 @@ type fqdnMapSpecs struct {
 	FqdnDenied    *ebpf.MapSpec `ebpf:"fqdn_denied"`
 	FqdnFlows     *ebpf.MapSpec `ebpf:"fqdn_flows"`
 	FqdnNames     *ebpf.MapSpec `ebpf:"fqdn_names"`
+	FqdnOwners    *ebpf.MapSpec `ebpf:"fqdn_owners"`
 	FqdnQueries   *ebpf.MapSpec `ebpf:"fqdn_queries"`
 	FqdnResolvers *ebpf.MapSpec `ebpf:"fqdn_resolvers"`
+	FqdnWork      *ebpf.MapSpec `ebpf:"fqdn_work"`
 }
 
 // fqdnVariableSpecs contains global variables before they are loaded into the kernel.
@@ -186,8 +236,10 @@ type fqdnMaps struct {
 	FqdnDenied    *ebpf.Map `ebpf:"fqdn_denied"`
 	FqdnFlows     *ebpf.Map `ebpf:"fqdn_flows"`
 	FqdnNames     *ebpf.Map `ebpf:"fqdn_names"`
+	FqdnOwners    *ebpf.Map `ebpf:"fqdn_owners"`
 	FqdnQueries   *ebpf.Map `ebpf:"fqdn_queries"`
 	FqdnResolvers *ebpf.Map `ebpf:"fqdn_resolvers"`
+	FqdnWork      *ebpf.Map `ebpf:"fqdn_work"`
 }
 
 func (m *fqdnMaps) Close() error {
@@ -197,8 +249,10 @@ func (m *fqdnMaps) Close() error {
 		m.FqdnDenied,
 		m.FqdnFlows,
 		m.FqdnNames,
+		m.FqdnOwners,
 		m.FqdnQueries,
 		m.FqdnResolvers,
+		m.FqdnWork,
 	)
 }
 

@@ -17,6 +17,9 @@ type Metrics struct {
 	entries    *prometheus.GaugeVec
 	policies   *prometheus.GaugeVec
 	attach     prometheus.Histogram
+
+	policyErrors prometheus.Counter
+	policyStale  prometheus.Gauge
 }
 
 func NewMetrics(version string, opts datapath.Options) *Metrics {
@@ -48,6 +51,14 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 			Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 		}),
 	}
+	m.policyErrors = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "fqdn_egress_policy_read_errors_total",
+		Help: "Times the watch on the FQDNEgressPolicy objects failed: no CRD, no permission, no API server.",
+	})
+	m.policyStale = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "fqdn_egress_policies_stale_seconds",
+		Help: "For how long the FQDNEgressPolicy objects could not be read. 0 while they can. What was last read stays in force meanwhile, unless the agent is told for how long at most.",
+	})
 	capacity := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "fqdn_egress_map_capacity",
 		Help: "How many entries each map holds at most. A full address or flow map evicts its least recently used entry.",
@@ -63,7 +74,7 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 	for _, state := range []string{"valid", "invalid"} {
 		m.policies.WithLabelValues(state).Set(0)
 	}
-	m.Registry.MustRegister(m.reconciles, m.revoked, m.pods, m.entries, m.policies, m.attach, capacity, info,
+	m.Registry.MustRegister(m.reconciles, m.revoked, m.pods, m.entries, m.policies, m.attach, m.policyErrors, m.policyStale, capacity, info,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

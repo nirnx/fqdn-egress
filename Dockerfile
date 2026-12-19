@@ -8,7 +8,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/clang-19 /usr/local/bin/clang \
  && ln -s /usr/bin/llvm-strip-19 /usr/local/bin/llvm-strip
-ENV GOFLAGS=-buildvcs=false
+# The build cache sits beside the module cache, in the volume the Makefile mounts at /go.
+ENV GOFLAGS=-buildvcs=false GOCACHE=/go/build-cache
 WORKDIR /src
 
 FROM toolchain AS build
