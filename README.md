@@ -156,13 +156,13 @@ name**. It does not look at TLS or HTTP.
   has been so. With `stalePoliciesAfter` set, no pod has rules after that long until the
   policies can be read again; an agent that starts and can read neither pods nor policies
   for that long takes away what the agent before it left.
-- A pod that starts on a node before the agent has gone over it has no programs on its
-  interface yet: its lookups are not read and its connections are left to the
+- A pod that starts before the agent has put its programs on the pod's interface is not
+  covered yet: its lookups are not read and its connections are left to the
   NetworkPolicies, which refuse what only a name allows, until its first lookup after the
-  agent has caught up. A client that does not try again fails. The agent goes over a node
-  as soon as it can read the API there, but a pod can be faster, on a node that has just
-  joined above all. A startup taint keeps pods off such a node: see
-  [Nodes that join](#nodes-that-join).
+  programs are on. A client that does not try again fails. That is what happens on a node
+  the agent has not gone over yet, a node that has just joined above all: the agent starts
+  as soon as it can read the API there, but a pod can be faster. A startup taint keeps pods
+  off such a node: see [Nodes that join](#nodes-that-join).
 - IPv4 only.
 
 ## Requirements
@@ -242,8 +242,10 @@ anyway and leaves the waiting to the client.
 
 A startup taint keeps pods away meanwhile. Make new nodes join with a taint and give the
 chart its key: the agent takes the taint off its own node when it covers the node, which
-is when it has read the pods and the policies, every pod of the node that a policy selects
-has its programs, and its watch on the host's interfaces is in place. With Karpenter:
+is when it has read the pods and the policies, has gone over every pod of the node, none
+of those a policy selects is without its programs (pods on the host's network have no
+interface of their own and do not count), and its watch on the host's interfaces is in
+place. With Karpenter:
 
 ```yaml
 # in the NodePool
@@ -264,10 +266,13 @@ startupTaint: fqdn-egress.nirnx.github.io/agent-not-ready
   `--register-with-taints`): one that is put on later leaves the gap open.
 - Set the value before the taint, or together with it: an agent that was not given the key
   leaves the taint where it is, and such a node takes no pod.
-- A node keeps the taint while a pod on it that a policy selects is without its programs,
-  while the policies cannot be read, or while the agent may not change nodes. The agent's
-  log says which, and it looks again after every pod it goes over and at every resync.
-- The taint is taken off once. One that is put back later stays.
+- A node keeps the taint while a pod on it that a policy selects is without its programs
+  (its interface is not there yet, or the programs could not be attached), until the
+  policies have been read once, while they are set aside (`stalePoliciesAfter`), and while
+  the agent may not change nodes. A failure is in the agent's log; the agent looks again
+  whenever it has gone over a pod and at every resync.
+- Each agent takes the taint off once. One that is put back later stays until the agent on
+  that node is started again.
 - What the taint buys is that the agent is there first. A pod that lands afterwards gets
   its programs when its interface appears, as on any node: in the trials that was some
   tens of milliseconds later and before the pod's containers started, but nothing holds a

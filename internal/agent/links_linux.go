@@ -106,9 +106,10 @@ func routeTo(ip netip.Addr) (ifindex int, ok bool, err error) {
 	return 0, false, nil
 }
 
-// Watch calls f for every change to the host's interfaces until ctx ends, and lost whenever
-// events may have been missed (the kernel drops them when the socket's buffer is full).
-func (h *HostLinks) Watch(ctx context.Context, f func(LinkEvent), lost func()) {
+// Watch calls f for every change to the host's interfaces until ctx ends. It calls up(true)
+// each time its subscription is in place, since events may have been missed before that
+// (the kernel drops them when the socket's buffer is full), and up(false) when it broke.
+func (h *HostLinks) Watch(ctx context.Context, f func(LinkEvent), up func(bool)) {
 	for ctx.Err() == nil {
 		updates := make(chan netlink.LinkUpdate, 256)
 		done := make(chan struct{})
@@ -123,7 +124,7 @@ func (h *HostLinks) Watch(ctx context.Context, f func(LinkEvent), lost func()) {
 		if err != nil {
 			h.Log.Warn("cannot watch the host's interfaces", "error", err)
 		} else {
-			lost() // whatever changed while nobody watched
+			up(true) // and whatever changed while nobody watched is looked for
 		loop:
 			for {
 				select {
@@ -137,6 +138,7 @@ func (h *HostLinks) Watch(ctx context.Context, f func(LinkEvent), lost func()) {
 					f(LinkEvent{Name: u.Attrs().Name, Index: u.Attrs().Index, Gone: u.Header.Type == unix.RTM_DELLINK})
 				}
 			}
+			up(false)
 			close(done)
 		}
 		select {
