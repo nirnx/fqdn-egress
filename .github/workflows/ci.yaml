@@ -80,9 +80,12 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
-          # A release v1.2.3 is also 1.2.3, 1.2 and latest; a pre-release is itself alone.
+          # A release v1.2.3 is also 1.2.3, 1.2 and latest; a pre-release v1.2.3-rc.1 is
+          # also 1.2.3-rc.1 and nothing else. The tag itself comes from {{raw}}: the chart
+          # installs the image of that name, and for a pre-release the action turns every
+          # other pattern into {{version}}.
           tags: |
-            type=semver,pattern=v{{version}}
+            type=semver,pattern={{raw}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=ref,event=branch
