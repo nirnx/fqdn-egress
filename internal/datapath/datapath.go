@@ -68,16 +68,23 @@ func Load(opts Options) (*Datapath, error) {
 	if err := checkBPFFS(opts.PinPath); err != nil {
 		return nil, err
 	}
+	// The programs keep the time of a flow's last look at its rule in ticks that wrap after
+	// 104 days, and rely on no flow staying silent in the table for anything like that.
+	if opts.FlowIdle > 60*24*time.Hour || opts.FlowRecheck < 0 || opts.FlowRecheck > time.Minute {
+		return nil, fmt.Errorf("a flow's idle time of %s or the time between looks at its rule of %s: at most 60 days and a minute",
+			opts.FlowIdle, opts.FlowRecheck)
+	}
 	spec, err := loadFqdn()
 	if err != nil {
 		return nil, fmt.Errorf("the embedded programs: %w", err)
 	}
 	for name, value := range map[string]any{
-		"flow_idle_ns":   uint64(opts.FlowIdle.Nanoseconds()),
-		"flow_linger_ns": uint64(min(opts.FlowLinger, opts.FlowIdle).Nanoseconds()),
-		"query_wait_ns":  uint64(opts.QueryWait.Nanoseconds()),
-		"min_hold_s":     uint32(opts.MinHold.Seconds()),
-		"max_hold_s":     uint32(opts.MaxHold.Seconds()),
+		"flow_idle_ns":    uint64(opts.FlowIdle.Nanoseconds()),
+		"flow_linger_ns":  uint64(min(opts.FlowLinger, opts.FlowIdle).Nanoseconds()),
+		"flow_recheck_ns": uint64(opts.FlowRecheck.Nanoseconds()),
+		"query_wait_ns":   uint64(opts.QueryWait.Nanoseconds()),
+		"min_hold_s":      uint32(opts.MinHold.Seconds()),
+		"max_hold_s":      uint32(opts.MaxHold.Seconds()),
 	} {
 		v, ok := spec.Variables[name]
 		if !ok {
@@ -248,16 +255,12 @@ func (d *Datapath) openState() error {
 	if d.maps.FqdnNames == nil {
 		return nil
 	}
-	var k fqdnNameKey
-	var v fqdnNameVal
-	it := d.maps.FqdnNames.Iterate()
-	for it.Next(&k, &v) {
+	if err := scan(d.maps.FqdnNames, func(k *fqdnNameKey, v *fqdnNameVal) {
 		if d.names[k.Ifindex] == nil {
 			d.names[k.Ifindex] = map[fqdnNameKey]fqdnNameVal{}
 		}
-		d.names[k.Ifindex][k] = v
-	}
-	if err := it.Err(); err != nil {
+		d.names[k.Ifindex][*k] = *v
+	}); err != nil {
 		return err
 	}
 	// The rules that count are the ones in the names map: a run that stopped between the two
@@ -737,9 +740,11 @@ func (d *Datapath) syncLive() error {
 	return nil
 }
 
-// revoke deletes the flows that the rules and ports in lost had opened on an interface;
-// their addresses stopped counting when fqdn_live was written. cause is an error that
-// stopped the caller; it is returned with whatever goes wrong here.
+// revoke deletes the flows that the rules and ports in lost had opened on an interface,
+// which cuts their connections at once. Their addresses stopped counting when fqdn_live
+// was written, and a flow this misses stops within Options.FlowRecheck: the programs look
+// its rule up again that often. cause is an error that stopped the caller; it is returned
+// with whatever goes wrong here.
 func (d *Datapath) revoke(ifindex uint32, lost []gone, cause error) (int, error) {
 	if len(lost) == 0 {
 		return 0, cause
@@ -787,25 +792,68 @@ func (d *Datapath) Rules(ifindex uint32) map[string][]uint16 {
 	return out
 }
 
-// deleteWhere deletes the entries match picks. The kernel changes these maps while they are
-// read, so a pass can miss an entry or end early; the next pass gets what this one left.
-// An entry is looked at once more right before it goes, because the programs may have
-// renewed it since the pass saw it.
+// scanBatch is how many entries scan asks the kernel for at a time, to begin with.
+var scanBatch = 1024
+
+// scan calls visit for every entry of a map.
+//
+// The programs change their maps while the agent reads them. Going through a hash map key
+// by key starts over from the top whenever the key it stands on has gone meanwhile, and in
+// a full map that is written all the time such a pass may never see the far end: whoever
+// fills the connection table could keep the agent from finding entries there. So hash maps
+// are read a bucket at a time, which the kernel does under the bucket's lock and without
+// ever turning back: every entry that is there for the whole pass is seen, once. Other
+// kinds of map, which only the agent writes, are gone through key by key.
+func scan[K, V any](m *ebpf.Map, visit func(*K, *V)) error {
+	if t := m.Type(); t != ebpf.Hash && t != ebpf.LRUHash {
+		var (
+			k K
+			v V
+		)
+		it := m.Iterate()
+		for it.Next(&k, &v) {
+			visit(&k, &v)
+		}
+		return it.Err()
+	}
+	var cursor ebpf.MapBatchCursor
+	size := scanBatch
+	keys, values := make([]K, size), make([]V, size)
+	for {
+		n, err := m.BatchLookup(&cursor, keys, values, nil)
+		if errors.Is(err, unix.ENOSPC) && n == 0 && size <= int(m.MaxEntries()) {
+			// One bucket holds more than fits: the same bucket again, with more room.
+			size *= 2
+			keys, values = make([]K, size), make([]V, size)
+			continue
+		}
+		for i := 0; i < n; i++ {
+			visit(&keys[i], &values[i])
+		}
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil // the last bucket
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// deleteWhere deletes the entries match picks, and counts the others. An entry is looked
+// at once more right before it goes, because the programs may have renewed it since the
+// pass saw it.
 func deleteWhere[K, V any](m *ebpf.Map, match func(*K, *V) bool) (kept int, err error) {
 	var (
-		k      K
 		v      V
 		doomed []K
 	)
-	it := m.Iterate()
-	for it.Next(&k, &v) {
-		if match(&k, &v) {
-			doomed = append(doomed, k)
+	if err := scan(m, func(k *K, v *V) {
+		if match(k, v) {
+			doomed = append(doomed, *k)
 		} else {
 			kept++
 		}
-	}
-	if err := it.Err(); err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
+	}); err != nil {
 		return kept, err
 	}
 	for i := range doomed {
@@ -1101,16 +1149,9 @@ type Snapshot struct {
 // Snapshot reads the address and flow maps once.
 func (d *Datapath) Snapshot() (Snapshot, error) {
 	out := Snapshot{Addresses: map[uint32][]Address{}, Flows: map[uint32]int{}}
-	var (
-		k  fqdnAllowKey
-		v  fqdnAllowVal
-		fk fqdnFlowKey
-		f  fqdnFlowVal
-	)
 	now := monotonic()
 	vouched := d.vouched()
-	it := d.maps.FqdnAllowed.Iterate()
-	for it.Next(&k, &v) {
+	if err := scan(d.maps.FqdnAllowed, func(k *fqdnAllowKey, v *fqdnAllowVal) {
 		var until uint64
 		for i := range v.Until {
 			if v.Until[i] >= now && v.Until[i] > until && vouched(k.Ifindex, v.Rule[i], k.Port) {
@@ -1118,22 +1159,18 @@ func (d *Datapath) Snapshot() (Snapshot, error) {
 			}
 		}
 		if until == 0 {
-			continue
+			return
 		}
 		out.Addresses[k.Ifindex] = append(out.Addresses[k.Ifindex],
 			Address{Addr: addrOf(k.Addr), Port: htons(k.Port), Expires: time.Duration(int64(until) - int64(now))})
-	}
-	if err := it.Err(); err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
+	}); err != nil {
 		return out, err
 	}
-	it = d.maps.FqdnFlows.Iterate()
-	for it.Next(&fk, &f) {
-		if f.Expires > now {
-			out.Flows[fk.Ifindex]++
+	// A flow counts while its rule does: the programs pass nothing of it after that.
+	err := scan(d.maps.FqdnFlows, func(k *fqdnFlowKey, f *fqdnFlowVal) {
+		if f.Expires > now && vouched(k.Ifindex, f.Rule, k.PeerPort) {
+			out.Flows[k.Ifindex]++
 		}
-	}
-	if err := it.Err(); err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
-		return out, err
-	}
-	return out, nil
+	})
+	return out, err
 }

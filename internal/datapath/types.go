@@ -17,9 +17,14 @@ type Options struct {
 
 	FlowIdle   time.Duration // a silent flow is forgotten after this
 	FlowLinger time.Duration // and one that either side closed, after this
-	QueryWait  time.Duration // a DNS answer later than this is ignored
-	MinHold    time.Duration // an address stays at least this long, whatever its TTL
-	MaxHold    time.Duration // and at most this long
+	// FlowRecheck is how long the programs take a flow's rule to be in force without
+	// looking it up again: a connection outlives its rule by this long at most, should the
+	// agent not have deleted the flow by then. At most a minute; the programs count it in
+	// units of about 4 ms.
+	FlowRecheck time.Duration
+	QueryWait   time.Duration // a DNS answer later than this is ignored
+	MinHold     time.Duration // an address stays at least this long, whatever its TTL
+	MaxHold     time.Duration // and at most this long
 
 	MaxNames     uint32
 	MaxAddresses uint32
@@ -32,6 +37,7 @@ func Defaults(pinPath string) Options {
 		PinPath:      pinPath,
 		FlowIdle:     15 * time.Minute,
 		FlowLinger:   time.Minute,
+		FlowRecheck:  250 * time.Millisecond,
 		QueryWait:    10 * time.Second,
 		MinHold:      2 * time.Minute,
 		MaxHold:      24 * time.Hour,

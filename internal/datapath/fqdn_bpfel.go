@@ -79,7 +79,7 @@ type fqdnFlowKey struct {
 type fqdnFlowVal struct {
 	_       structs.HostLayout
 	Expires uint64
-	Closing uint32
+	Seen    uint32
 	Rule    uint32
 }
 
@@ -146,6 +146,7 @@ const (
 	fqdnProgFqdnToPod    = "fqdn_to_pod"
 	fqdnVarFlowIdleNs    = "flow_idle_ns"
 	fqdnVarFlowLingerNs  = "flow_linger_ns"
+	fqdnVarFlowRecheckNs = "flow_recheck_ns"
 	fqdnVarMaxHoldS      = "max_hold_s"
 	fqdnVarMinHoldS      = "min_hold_s"
 	fqdnVarQueryWaitNs   = "query_wait_ns"
@@ -217,11 +218,12 @@ type fqdnMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type fqdnVariableSpecs struct {
-	FlowIdleNs   *ebpf.VariableSpec `ebpf:"flow_idle_ns"`
-	FlowLingerNs *ebpf.VariableSpec `ebpf:"flow_linger_ns"`
-	MaxHoldS     *ebpf.VariableSpec `ebpf:"max_hold_s"`
-	MinHoldS     *ebpf.VariableSpec `ebpf:"min_hold_s"`
-	QueryWaitNs  *ebpf.VariableSpec `ebpf:"query_wait_ns"`
+	FlowIdleNs    *ebpf.VariableSpec `ebpf:"flow_idle_ns"`
+	FlowLingerNs  *ebpf.VariableSpec `ebpf:"flow_linger_ns"`
+	FlowRecheckNs *ebpf.VariableSpec `ebpf:"flow_recheck_ns"`
+	MaxHoldS      *ebpf.VariableSpec `ebpf:"max_hold_s"`
+	MinHoldS      *ebpf.VariableSpec `ebpf:"min_hold_s"`
+	QueryWaitNs   *ebpf.VariableSpec `ebpf:"query_wait_ns"`
 }
 
 // fqdnObjects contains all objects after they have been loaded into the kernel.
@@ -275,11 +277,12 @@ func (m *fqdnMaps) Close() error {
 //
 // It can be passed to loadFqdnObjects or ebpf.CollectionSpec.LoadAndAssign.
 type fqdnVariables struct {
-	FlowIdleNs   *ebpf.Variable `ebpf:"flow_idle_ns"`
-	FlowLingerNs *ebpf.Variable `ebpf:"flow_linger_ns"`
-	MaxHoldS     *ebpf.Variable `ebpf:"max_hold_s"`
-	MinHoldS     *ebpf.Variable `ebpf:"min_hold_s"`
-	QueryWaitNs  *ebpf.Variable `ebpf:"query_wait_ns"`
+	FlowIdleNs    *ebpf.Variable `ebpf:"flow_idle_ns"`
+	FlowLingerNs  *ebpf.Variable `ebpf:"flow_linger_ns"`
+	FlowRecheckNs *ebpf.Variable `ebpf:"flow_recheck_ns"`
+	MaxHoldS      *ebpf.Variable `ebpf:"max_hold_s"`
+	MinHoldS      *ebpf.Variable `ebpf:"min_hold_s"`
+	QueryWaitNs   *ebpf.Variable `ebpf:"query_wait_ns"`
 }
 
 // fqdnPrograms contains all programs after they have been loaded into the kernel.

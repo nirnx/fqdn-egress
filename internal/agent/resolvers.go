@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 )
 
-// DefaultDenied are the ranges no DNS answer opens unless the agent is told otherwise:
+// DefaultDenied are the ranges no DNS answer opens unless an exception says otherwise:
 // everything that is not an address on the internet. A name that resolves into the cluster
 // or the network around it would otherwise get past the NetworkPolicies that govern them.
 var DefaultDenied = []string{
@@ -27,6 +28,36 @@ var DefaultDenied = []string{
 	"203.0.113.0/24",  // documentation
 	"224.0.0.0/4",     // multicast
 	"240.0.0.0/4",     // reserved, broadcast
+}
+
+// DeniedRanges gives the ranges no DNS answer can open and the exceptions inside them:
+// DefaultDenied and more, and exceptions. More ranges never take the place of the default
+// ones, so that denying one range more does not open the private ranges. An exception that
+// is exactly a default range takes that range off the list.
+func DeniedRanges(more, exceptions []netip.Prefix) (denied, excepted []netip.Prefix, err error) {
+	defaults, err := ParsePrefixes(DefaultDenied)
+	if err != nil {
+		return nil, nil, err
+	}
+	lifted := map[netip.Prefix]bool{}
+	for _, e := range exceptions {
+		if slices.Contains(defaults, e) && !slices.Contains(more, e) {
+			lifted[e] = true
+		} else {
+			excepted = append(excepted, e)
+		}
+	}
+	for _, p := range defaults {
+		if !lifted[p] {
+			denied = append(denied, p)
+		}
+	}
+	for _, p := range more {
+		if !slices.Contains(denied, p) {
+			denied = append(denied, p)
+		}
+	}
+	return denied, excepted, nil
 }
 
 // ParsePrefixes reads a list of ranges.

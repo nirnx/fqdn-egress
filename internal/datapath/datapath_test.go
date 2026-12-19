@@ -4,6 +4,7 @@ package datapath
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -1428,5 +1429,215 @@ func TestDeniedRangesAfterInterruptedReplacements(t *testing.T) {
 	}
 	if err := it.Err(); err != nil || left != MaxRanges {
 		t.Errorf("%d ranges in the map (%v), want the last set's %d", left, err, MaxRanges)
+	}
+}
+
+// What a rule opened is passed while the rule is in force: the programs ask again every
+// so often in a connection's life, so cutting one does not depend on the agent finding it
+// in a table that the pods fill.
+func TestConnectionsEndWithTheirRule(t *testing.T) {
+	const recheck = 200 * time.Millisecond
+	h := load(t, func(o *Options) { o.FlowRecheck = recheck })
+	h.rules(h.if1, "example.com example.org", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	h.resolve(h.if1, "example.org", record{a: public2, ttl: 3600})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	h.fromPod(h.if1, tcp(pod, public2, 51001, 443, syn))
+	in := func(from netip.Addr, port uint16) uint32 { return h.toPod(h.if1, tcp(from, pod, 443, port, ack)) }
+	out := func(to netip.Addr, port uint16) uint32 { return h.fromPod(h.if1, tcp(pod, to, port, 443, ack)) }
+	if in(public, 51000) != pass || out(public, 51000) != pass || in(public2, 51001) != pass {
+		t.Fatal("open connections are not passed")
+	}
+	flow := func(to netip.Addr, port uint16) (fqdnFlowVal, error) {
+		var v fqdnFlowVal
+		k := fqdnFlowKey{Ifindex: h.if1, PodAddr: be32(pod), PeerAddr: be32(to), PodPort: htons(port), PeerPort: htons(443)}
+		return v, h.d.maps.FqdnFlows.Lookup(&k, &v)
+	}
+	f, err := flow(public, 51000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rule is no longer in force and the connection is still in the table, as when
+	// the agent has not come to it yet, or cannot.
+	if err := h.d.maps.FqdnLive.Delete(&fqdnLiveKey{Ifindex: h.if1, Rule: f.Rule}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flow(public, 51000); err != nil {
+		t.Fatalf("the test took the connection out of the table itself: %v", err)
+	}
+	// The programs take a rule to be in force for a while without asking again.
+	time.Sleep(recheck + 50*time.Millisecond)
+	if got := in(public, 51000); got != next {
+		t.Errorf("a packet to the pod on a connection whose rule is gone: %#x", got)
+	}
+	if got := out(public, 51000); got != next {
+		t.Errorf("a packet from the pod on a connection whose rule is gone: %#x", got)
+	}
+	if _, err := flow(public, 51000); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("a connection nothing vouches for stayed in the table: %v", err)
+	}
+	if in(public2, 51001) != pass || out(public2, 51001) != pass {
+		t.Error("the connection of the rule that stayed is not passed")
+	}
+}
+
+// A connection goes on when the rule that opened it leaves and another rule of the pod
+// had learned the same address for the same port: the pod's next packet finds it.
+func TestConnectionTakenOverByAnotherRule(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com example.org", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	h.resolve(h.if1, "example.org", record{a: public, ttl: 3600})
+	h.rules(h.if1, "example.org", 443)
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)); got != next {
+		t.Errorf("a packet to the pod before the pod's own next one: %#x", got)
+	}
+	if got := h.fromPod(h.if1, tcp(pod, public, 51000, 443, ack)); got != pass {
+		t.Fatalf("the pod's next packet, to an address another of its names had learned: %#x", got)
+	}
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)); got != pass {
+		t.Errorf("a packet to the pod after that: %#x", got)
+	}
+	h.rules(h.if1, "example.net", 443)
+	if h.fromPod(h.if1, tcp(pod, public, 51000, 443, ack)) != next || h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)) != next {
+		t.Error("the connection outlived the last rule that had learned its address")
+	}
+}
+
+// A pass over a map sees every entry that is there from its start to its end, once, while
+// other entries come and go, and whatever the size of a bucket.
+func TestScanSeesEverything(t *testing.T) {
+	const stable, passes = 3000, 40
+	h := load(t, func(o *Options) { o.MaxFlows = 8192 })
+	m := h.d.maps.FqdnFlows
+	for i := uint32(0); i < stable; i++ {
+		if err := m.Put(&fqdnFlowKey{Ifindex: 1, PeerAddr: i}, &fqdnFlowVal{Expires: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := uint32(0); ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			k := fqdnFlowKey{Ifindex: 2, PeerAddr: i % 512}
+			_ = m.Put(&k, &fqdnFlowVal{Expires: 1})
+			_ = m.Delete(&k)
+		}
+	}()
+	check := func(what string) {
+		t.Helper()
+		seen := map[uint32]int{}
+		if err := scan(m, func(k *fqdnFlowKey, _ *fqdnFlowVal) {
+			if k.Ifindex == 1 {
+				seen[k.PeerAddr]++
+			}
+		}); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		for i := uint32(0); i < stable; i++ {
+			if seen[i] != 1 {
+				t.Fatalf("%s: entry %d was seen %d times, %d of %d seen at all", what, i, seen[i], len(seen), stable)
+			}
+		}
+	}
+	for i := 0; i < passes; i++ {
+		check("a pass beside writes")
+	}
+	// Buckets that hold more than is asked for at a time: the pass asks for more.
+	defer func(n int) { scanBatch = n }(scanBatch)
+	scanBatch = 1
+	check("a pass that begins with room for one entry")
+	close(stop)
+	<-done
+	var v fqdnFlowVal
+	for i := uint32(0); i < stable; i++ {
+		if err := m.Lookup(&fqdnFlowKey{Ifindex: 1, PeerAddr: i}, &v); err != nil {
+			t.Fatalf("the test lost its own entry %d: %v", i, err)
+		}
+	}
+
+	// And what deletes by such a pass leaves nothing behind in a map that is full.
+	kept, err := deleteWhere(m, func(k *fqdnFlowKey, _ *fqdnFlowVal) bool { return k.Ifindex == 1 && k.PeerAddr%2 == 0 })
+	if err != nil || kept != stable/2 {
+		t.Fatalf("deleting half: kept %d, %v", kept, err)
+	}
+	left := 0
+	if err := scan(m, func(k *fqdnFlowKey, _ *fqdnFlowVal) {
+		left++
+		if k.PeerAddr%2 == 0 {
+			t.Errorf("entry %d was to go", k.PeerAddr)
+		}
+	}); err != nil || left != stable/2 {
+		t.Fatalf("after deleting half: %d left, %v", left, err)
+	}
+}
+
+// What the agent shows of a pod's connections is what the programs still pass: an entry
+// in the table whose rule is gone is not a connection.
+func TestSnapshotCountsWhatIsPassed(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	var f fqdnFlowVal
+	k := fqdnFlowKey{Ifindex: h.if1, PodAddr: be32(pod), PeerAddr: be32(public), PodPort: htons(51000), PeerPort: htons(443)}
+	if err := h.d.maps.FqdnFlows.Lookup(&k, &f); err != nil {
+		t.Fatal(err)
+	}
+	// The same connection twice more: under a rule that no name has, and to a port that
+	// its rule does not have, neither looked up yet.
+	stray, port := k, k
+	stray.PodPort, port.PeerPort = htons(51001), htons(8443)
+	if err := h.d.maps.FqdnFlows.Put(&stray, &fqdnFlowVal{Expires: f.Expires, Rule: f.Rule + 1}); err != nil {
+		t.Fatal(err)
+	}
+	f.Seen = 0
+	if err := h.d.maps.FqdnFlows.Put(&port, &f); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := h.d.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Flows[h.if1] != 1 {
+		t.Errorf("snapshot: %+v, want the one connection that is passed", snap)
+	}
+	if h.toPod(h.if1, tcp(public, pod, 443, 51001, ack)) != next || h.toPod(h.if1, tcp(public, pod, 8443, 51000, ack)) != next {
+		t.Error("an entry in the table under a rule or a port that is not in force is passed")
+	}
+	if h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)) != pass {
+		t.Error("the connection is not")
+	}
+}
+
+// Between two looks at its rule a connection costs no second lookup, and it is the look
+// that ends it: with no time between looks, the next packet does.
+func TestConnectionEndsAtTheNextLook(t *testing.T) {
+	h := load(t, func(o *Options) { o.FlowRecheck = 0 })
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	var f fqdnFlowVal
+	k := fqdnFlowKey{Ifindex: h.if1, PodAddr: be32(pod), PeerAddr: be32(public), PodPort: htons(51000), PeerPort: htons(443)}
+	if err := h.d.maps.FqdnFlows.Lookup(&k, &f); err != nil {
+		t.Fatal(err)
+	}
+	if h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)) != pass {
+		t.Fatal("an open connection is not passed")
+	}
+	if err := h.d.maps.FqdnLive.Delete(&fqdnLiveKey{Ifindex: h.if1, Rule: f.Rule}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)); got != next {
+		t.Errorf("the next packet to the pod: %#x", got)
+	}
+	if got := h.fromPod(h.if1, tcp(pod, public, 51000, 443, ack)); got != next {
+		t.Errorf("the next packet from the pod: %#x", got)
 	}
 }

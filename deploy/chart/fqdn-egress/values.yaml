@@ -15,12 +15,13 @@ fullnameOverride: ""
 # With NodeLocal DNSCache that is the cache's address.
 resolvers: []
 
-# Ranges no DNS answer can open. Empty: every range that is not on the internet (private,
-# shared, loopback, link-local, multicast, reserved). A name that resolves into one of them is
-# left to the NetworkPolicies.
+# More ranges no DNS answer can open. Every range that is not on the internet (private,
+# shared, loopback, link-local, multicast, reserved; 15 ranges) is denied whatever is listed
+# here: a name that resolves into one of them is left to the NetworkPolicies.
 deniedCIDRs: []
-# Exceptions inside the denied ranges, for instance the subnets that hold VPC endpoints.
-# At most 128 ranges and exceptions together.
+# Exceptions inside the denied ranges, for instance the subnets that hold VPC endpoints. An
+# exception that is exactly one of the built-in ranges takes that range off the list.
+# At most 128 ranges and exceptions together, the built-in ones included.
 allowedCIDRs: []
 
 # The AWS VPC CNI's prefix of pods' host interfaces (AWS_VPC_K8S_CNI_VETHPREFIX). The agent

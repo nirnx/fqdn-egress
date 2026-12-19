@@ -116,8 +116,8 @@ func runAgent(args []string) error {
 		allowed    list
 	)
 	fs.Var(&resolvers, "resolver", "an address whose DNS answers are believed; may be repeated (default: the name servers of -resolv-conf)")
-	fs.Var(&denied, "denied-cidr", "a range no DNS answer can open; may be repeated (default: every range that is not on the internet)")
-	fs.Var(&allowed, "allowed-cidr", "an exception inside a denied range, such as the subnets of VPC endpoints; may be repeated")
+	fs.Var(&denied, "denied-cidr", "one more range no DNS answer can open, besides every range that is not on the internet; may be repeated")
+	fs.Var(&allowed, "allowed-cidr", "an exception inside a denied range, such as the subnets of VPC endpoints, or a whole default range; may be repeated")
 	fs.StringVar(&opts.PinPath, "bpffs", opts.PinPath, "a directory on the host's BPF file system, where the maps are kept across restarts")
 	fs.DurationVar(&opts.FlowIdle, "flow-idle", opts.FlowIdle, "a connection that has been silent this long is forgotten")
 	fs.DurationVar(&opts.FlowLinger, "flow-linger", opts.FlowLinger, "a connection either side has closed is forgotten after this")
@@ -170,16 +170,17 @@ func runAgent(args []string) error {
 			return fmt.Errorf("no -resolver given and none found: %w", err)
 		}
 	}
-	if len(denied) == 0 {
-		denied = agent.DefaultDenied
-	}
-	deniedRanges, err := agent.ParsePrefixes(denied)
+	more, err := agent.ParsePrefixes(denied)
 	if err != nil {
 		return fmt.Errorf("-denied-cidr: %w", err)
 	}
 	exceptions, err := agent.ParsePrefixes(allowed)
 	if err != nil {
 		return fmt.Errorf("-allowed-cidr: %w", err)
+	}
+	deniedRanges, exceptions, err := agent.DeniedRanges(more, exceptions)
+	if err != nil {
+		return err
 	}
 
 	cfg, err := kubeConfig(*kubeconfig)

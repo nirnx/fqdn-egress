@@ -2,6 +2,7 @@ package agent
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 )
 
@@ -38,5 +39,39 @@ func TestDefaultDenied(t *testing.T) {
 		if denied(a) {
 			t.Errorf("%s is on the internet and denied", a)
 		}
+	}
+}
+
+// More denied ranges come on top of the default ones; only an exception takes one away.
+func TestDeniedRanges(t *testing.T) {
+	p := func(list ...string) []netip.Prefix {
+		out, err := ParsePrefixes(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	defaults := p(DefaultDenied...)
+	has := func(list []netip.Prefix, s string) bool { return slices.Contains(list, netip.MustParsePrefix(s)) }
+
+	denied, excepted, err := DeniedRanges(nil, nil)
+	if err != nil || len(denied) != len(defaults) || len(excepted) != 0 {
+		t.Fatalf("nothing said: %v %v %v", denied, excepted, err)
+	}
+	denied, excepted, _ = DeniedRanges(p("198.51.100.0/24", "8.8.8.0/24"), p("10.9.0.0/24"))
+	if len(denied) != len(defaults)+1 || !has(denied, "8.8.8.0/24") || !has(denied, "10.0.0.0/8") || !has(denied, "169.254.0.0/16") {
+		t.Errorf("one more range, and one that is a default already: %v", denied)
+	}
+	if len(excepted) != 1 || !has(excepted, "10.9.0.0/24") {
+		t.Errorf("an exception inside a range: %v", excepted)
+	}
+	denied, excepted, _ = DeniedRanges(nil, p("100.64.0.0/10", "10.9.0.0/24"))
+	if has(denied, "100.64.0.0/10") || len(denied) != len(defaults)-1 || len(excepted) != 1 || has(excepted, "100.64.0.0/10") {
+		t.Errorf("an exception that is a whole default range: %v %v", denied, excepted)
+	}
+	// Said both ways it is left for the datapath to refuse.
+	denied, excepted, _ = DeniedRanges(p("100.64.0.0/10"), p("100.64.0.0/10"))
+	if !has(denied, "100.64.0.0/10") || !has(excepted, "100.64.0.0/10") {
+		t.Errorf("a range both denied and excepted: %v %v", denied, excepted)
 	}
 }

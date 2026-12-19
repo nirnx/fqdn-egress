@@ -56,6 +56,7 @@
 /* Set by the agent when it loads the programs. */
 const volatile __u64 flow_idle_ns = 900 * NS_PER_S;	/* a silent flow is forgotten after this */
 const volatile __u64 flow_linger_ns = 60 * NS_PER_S;	/* and one that either side closed, after this */
+const volatile __u64 flow_recheck_ns = NS_PER_S / 4;	/* a flow's rule is looked up again after this */
 const volatile __u64 query_wait_ns = 10 * NS_PER_S;	/* an answer later than this is ignored */
 const volatile __u32 min_hold_s = 120;			/* an address stays at least this long */
 const volatile __u32 max_hold_s = 86400;		/* and at most this long */
@@ -97,11 +98,19 @@ struct flow_key {
 	__be16 peer_port;
 };
 
+/* Sixteen bytes: with its key and the table's own fields an entry is 80 bytes,
+ * which lies on two cache lines wherever it starts, and a larger one would at
+ * times lie on three. It is also what earlier versions pinned, with the flag
+ * where bit 0 is now, so an upgrade keeps the table. */
 struct flow_val {
 	__u64 expires;		/* clock() at which the flow is forgotten */
-	__u32 closing;		/* a FIN or RST was seen */
+	__u32 seen;		/* bit 0: a FIN or RST was seen. The rest: ticks() when its
+				 * rule was last seen to count */
 	__u32 rule;		/* the rule that passed its first packet */
 };
+
+#define FLOW_CLOSING 1U
+#define TICK_SHIFT   22		/* a tick is 2^22 ns, about 4 ms */
 
 /* A query is known by everything its answer has to repeat, so that two
  * questions a client sends under one id each wait for their own answer. */
@@ -351,13 +360,43 @@ static __always_inline struct dns_work *work(void)
 	return bpf_map_lookup_elem(&fqdn_work, &zero);
 }
 
+/* A flow goes by the rule it was opened through for as long as that rule counts.
+ * The agent deletes a rule's flows when it takes the rule away, but the programs
+ * do not rely on that: a pod can fill the table, and the agent can stop halfway.
+ * They look the rule up themselves, once every flow_recheck_ns of a flow's life
+ * and not for every packet: that keeps a second map out of the path of each
+ * one. So a connection outlives its rule by that long at most, whatever the
+ * agent does. A clock another CPU read later only makes this look sooner.
+ *
+ * The time of the last look is kept in 31 bits of ticks, which wrap after 104
+ * days. A flow is looked at whenever a packet comes more than flow_recheck_ns
+ * after the last look, and one that is silent for flow_idle_ns is gone, so the
+ * ticks of a flow in the table are never older than the idle time, which Load
+ * keeps far below the wrap. */
+static __always_inline __u32 ticks(__u64 now)
+{
+	return (__u32)(now >> TICK_SHIFT) << 1;
+}
+
+static __always_inline int flow_counts(__u32 ifindex, struct flow_val *f, __be16 port, __u64 now)
+{
+	__u32 t = ticks(now);
+
+	if ((t - (f->seen & ~FLOW_CLOSING)) >> 1 < (__u32)(flow_recheck_ns >> TICK_SHIFT))
+		return 1;
+	if (!fqdn_alive(ifindex, f->rule, port))
+		return 0;
+	f->seen = t | (f->seen & FLOW_CLOSING);
+	return 1;
+}
+
 /* A flow lives while its packets keep coming, and only briefly once either
  * side has closed it. */
 static __always_inline void touch(struct flow_val *f, const struct tcphdr *tcp, __u64 now)
 {
 	if (tcp->fin || tcp->rst)
-		f->closing = 1;
-	f->expires = now + (f->closing ? flow_linger_ns : flow_idle_ns);
+		f->seen |= FLOW_CLOSING;
+	f->expires = now + ((f->seen & FLOW_CLOSING) ? flow_linger_ns : flow_idle_ns);
 }
 
 /* Lower-cases eight bytes at once, without a branch. A label's length byte is
@@ -876,7 +915,8 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	fk.peer_port = tcp->dest;
 	f = bpf_map_lookup_elem(&fqdn_flows, &fk);
 	/* A SYN starts over: an earlier flow on the same ports does not vouch for it. */
-	if (f && now < f->expires && !(tcp->syn && !tcp->ack)) {
+	if (f && now < f->expires && !(tcp->syn && !tcp->ack) &&
+	    flow_counts(skb->ifindex, f, tcp->dest, now)) {
 		touch(f, tcp, now);
 		count(C_OUT_PACKETS);
 		return TCX_PASS;
@@ -886,8 +926,11 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	ak.addr = ip->daddr;
 	ak.port = tcp->dest;
 	av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
-	if (!av)
+	if (!av) {
+		if (f)
+			bpf_map_delete_elem(&fqdn_flows, &fk);
 		return TCX_NEXT;
+	}
 	/* Of the rules that still count, the one whose word lasts longest is the one
 	 * the flow goes by. */
 	for (i = 0; i < SLOTS; i++) {
@@ -899,8 +942,13 @@ int fqdn_from_pod(struct __sk_buff *skb)
 		until = u;
 		fresh.rule = rule;
 	}
-	if (!until)
+	if (!until) {
+		/* What is left of a flow nothing vouches for any more. */
+		if (f)
+			bpf_map_delete_elem(&fqdn_flows, &fk);
 		return TCX_NEXT;
+	}
+	fresh.seen = ticks(now);
 	touch(&fresh, tcp, now);
 	bpf_map_update_elem(&fqdn_flows, &fk, &fresh, BPF_ANY);
 	count(tcp->syn && !tcp->ack ? C_OUT_NEW : C_OUT_RESUMED);
@@ -952,7 +1000,7 @@ int fqdn_to_pod(struct __sk_buff *skb)
 		fk.peer_addr = ip->saddr;
 		fk.peer_port = tcp->source;
 		f = bpf_map_lookup_elem(&fqdn_flows, &fk);
-		if (f && now < f->expires) {
+		if (f && now < f->expires && flow_counts(skb->ifindex, f, tcp->source, now)) {
 			touch(f, tcp, now);
 			count(C_IN_PACKETS);
 			return TCX_PASS;
