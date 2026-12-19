@@ -57,6 +57,9 @@ spec:
                    too: `helm upgrade --reuse-values` knows only the values of the release it
                    upgrades, and an empty flag would stop the agent on every node. */}}
             - -stale-policies-after={{ .Values.stalePoliciesAfter | default "0s" }}
+            {{- with .Values.startupTaint }}
+            - -startup-taint={{ . }}
+            {{- end }}
             - -flow-idle={{ .Values.flows.idle }}
             - -flow-linger={{ .Values.flows.linger }}
             - -min-hold={{ .Values.hold.min }}

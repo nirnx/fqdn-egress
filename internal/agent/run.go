@@ -20,11 +20,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/nirnx/fqdn-egress/internal/policy"
@@ -58,9 +60,27 @@ type RunConfig struct {
 	Dynamic    dynamic.Interface
 	Watcher    LinkWatcher // nil: pods are picked up from the API's events and at each resync
 	Log        *slog.Logger
+
+	// Reach makes one new connection to the API and says whether it was answered. Given
+	// it, the agent asks the API nothing until one is: on a node that has just joined, the
+	// Service address the agent talks to leads nowhere until kube-proxy has written its
+	// rules, a connection opened before that is never answered, and the client would wait
+	// half a minute for it before it tried another. Nil: the API is asked at once.
+	Reach func(context.Context) error
+	// StartupTaint is the key of a taint the agent takes off its own node once it is ready
+	// and watching for new pods, so that nodes which join with that taint take no pod
+	// before the agent can put its programs on it. Empty: the node is left as it is.
+	StartupTaint string
 }
 
 const sweepKey = "\x00sweep"
+
+// How long one attempt to reach the API may take, and the pause before the next. Each is a
+// connection of its own: the answer to an earlier one never comes.
+const (
+	reachTimeout = 500 * time.Millisecond
+	reachPause   = 200 * time.Millisecond
+)
 
 // settled is how long the watch on the policies has to go without failing before it counts
 // as working again when nothing else says so. The reflector tries again at least once a
@@ -76,6 +96,13 @@ type runner struct {
 	queue    workqueue.TypedRateLimitingInterface[string]
 	ready    atomic.Bool
 	done     chan struct{}
+
+	// watching: the worker and the watch on the host's interfaces have been started, so a
+	// pod that lands on the node from now on is seen. untainted: the node carries no
+	// startup taint any more, or never did.
+	watching  atomic.Bool
+	untainted atomic.Bool
+	taintMu   sync.Mutex
 
 	mu       sync.Mutex
 	expected map[string]string    // interface name → pod
@@ -122,8 +149,9 @@ func trimPod(obj any) (any, error) {
 	}, nil
 }
 
-// Start begins watching and returns once the caches are being filled. The agent works until
-// ctx ends; the returned Runner says when it is ready and when it has stopped.
+// Start begins watching and returns at once: the caches are filled as soon as the API can
+// be reached. The agent works until ctx ends; the returned Runner says when it is ready and
+// when it has stopped.
 func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 	if cfg.NodeName == "" {
 		return nil, errors.New("the node's name is not set")
@@ -173,8 +201,13 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 		return nil, err
 	}
 
-	go r.pods.Run(ctx.Done())
-	go r.policies.Run(ctx.Done())
+	go func() {
+		if !r.reach() {
+			return
+		}
+		go r.pods.Run(ctx.Done())
+		r.policies.Run(ctx.Done())
+	}()
 	go func() {
 		defer close(r.done)
 		defer r.queue.ShutDown()
@@ -229,6 +262,10 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 				cfg.Watcher.Watch(ctx, r.linkChanged, r.enqueueAll)
 			}()
 		}
+		// Only now may pods land here: one that is scheduled the moment the taint goes is
+		// seen by the worker and the watch that have just been started.
+		r.watching.Store(true)
+		r.untaint()
 		ticker := time.NewTicker(cfg.Resync)
 		defer ticker.Stop()
 		for {
@@ -587,6 +624,104 @@ func (r *runner) sweep() {
 	// address, so it does not get past the first node either.
 	if clean && r.ready.CompareAndSwap(false, true) {
 		r.cfg.Log.Info("ready", "node", r.cfg.NodeName)
+	}
+	r.untaint()
+}
+
+// reach waits until the API answers a connection, trying a new one each time, and reports
+// whether it did before the agent was stopped. The time the agent was given to read the
+// API (StaleAfter) runs meanwhile: it counts from the agent's start.
+func (r *runner) reach() bool {
+	if r.cfg.Reach == nil {
+		return true
+	}
+	began := time.Now()
+	said := time.Time{}
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(r.ctx, reachTimeout)
+		err := r.cfg.Reach(ctx)
+		cancel()
+		if err == nil {
+			if attempt > 1 {
+				r.cfg.Log.Info("the API answers", "after", time.Since(began).Round(time.Millisecond).String(), "attempts", attempt)
+			}
+			return true
+		}
+		if r.ctx.Err() != nil {
+			return false
+		}
+		if time.Since(said) > 30*time.Second {
+			said = time.Now()
+			r.cfg.Log.Info("the API does not answer yet, nothing is read until it does: on a node that has just joined, its Service address works only once kube-proxy has written its rules",
+				"for", time.Since(began).Round(time.Millisecond).String(), "error", err)
+		}
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-time.After(reachPause):
+		}
+	}
+}
+
+// untaint takes the startup taint off this node, once the agent is ready and sees the pods
+// that land from then on. It does it once: a failure is tried again at the next sweep, and
+// a node without the taint (a pool that does not set it, an agent that was restarted) is
+// left as it is. Other taints stay; the node is changed only as it was read, so that what
+// another controller changed meanwhile is not undone.
+func (r *runner) untaint() {
+	key := r.cfg.StartupTaint
+	if key == "" || !r.ready.Load() || !r.watching.Load() || r.untainted.Load() || r.ctx.Err() != nil {
+		return
+	}
+	r.taintMu.Lock()
+	defer r.taintMu.Unlock()
+	if r.untainted.Load() {
+		return
+	}
+	// Short: this is the worker's time too, and it comes round again at the next sweep.
+	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	defer cancel()
+	nodes := r.cfg.Kube.CoreV1().Nodes()
+	removed := false
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		node, err := nodes.Get(ctx, r.cfg.NodeName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		kept := make([]corev1.Taint, 0, len(node.Spec.Taints))
+		for _, t := range node.Spec.Taints {
+			if t.Key != key {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == len(node.Spec.Taints) {
+			return nil
+		}
+		// The taints are one list that a patch replaces whole: with the version it was
+		// read at, the API refuses the patch if anything changed in between.
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{"resourceVersion": node.ResourceVersion},
+			"spec":     map[string]any{"taints": kept},
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := nodes.Patch(ctx, r.cfg.NodeName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			return err
+		}
+		removed = true
+		return nil
+	})
+	if err != nil {
+		if r.ctx.Err() == nil {
+			r.cfg.Log.Error("cannot take the startup taint off the node, which takes no pod until it is gone: may the agent get and patch nodes?",
+				"node", r.cfg.NodeName, "taint", key, "error", err)
+		}
+		return
+	}
+	r.untainted.Store(true)
+	if removed {
+		r.cfg.Log.Info("took the startup taint off the node", "node", r.cfg.NodeName, "taint", key)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -111,6 +112,7 @@ func runAgent(args []string) error {
 		vethPrefix = fs.String("veth-prefix", "eni", "the AWS VPC CNI's prefix of pods' host interfaces (its AWS_VPC_K8S_CNI_VETHPREFIX)")
 		staleAfter = fs.Duration("stale-policies-after", 0, "for how long the policies that were last read stay in force while the API cannot be asked for them; after that no pod has rules until it can (0: for as long as it takes)")
 		resolvConf = fs.String("resolv-conf", "/etc/resolv.conf", "where the resolvers are read from when -resolver is not given")
+		startTaint = fs.String("startup-taint", "", "the key of a taint the agent takes off its own node once it is ready there, for nodes that join with it so that no pod lands before the agent can cover it (default: none; needs get and patch on nodes)")
 		resolvers  list
 		denied     list
 		allowed    list
@@ -158,6 +160,11 @@ func runAgent(args []string) error {
 	if *staleAfter < 0 {
 		return fmt.Errorf("-stale-policies-after is %s: it cannot be negative", *staleAfter)
 	}
+	if *startTaint != "" {
+		if problems := validation.IsQualifiedName(*startTaint); len(problems) > 0 {
+			return fmt.Errorf("-startup-taint %q is no taint key: %s", *startTaint, strings.Join(problems, "; "))
+		}
+	}
 	if *maxNames < 1 || *maxAddresses < 1 || *maxFlows < 1 || *maxNames > 1<<24 || *maxAddresses > 1<<24 || *maxFlows > 1<<24 {
 		return errors.New("-max-names, -max-addresses and -max-flows must each be between 1 and 16777216")
 	}
@@ -188,6 +195,10 @@ func runAgent(args []string) error {
 		return err
 	}
 	cfg.UserAgent = "fqdn-egress/" + version
+	reach, apiAddress, err := agent.Reacher(cfg)
+	if err != nil {
+		return err
+	}
 	kube, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return err
@@ -212,7 +223,8 @@ func runAgent(args []string) error {
 		return fmt.Errorf("setting the denied ranges: %w", err)
 	}
 	log.Info("loaded", "version", version, "node", *nodeName, "bpffs", opts.PinPath,
-		"resolvers", fmt.Sprint(trusted), "denied", fmt.Sprint(deniedRanges), "exceptions", fmt.Sprint(exceptions))
+		"resolvers", fmt.Sprint(trusted), "denied", fmt.Sprint(deniedRanges), "exceptions", fmt.Sprint(exceptions),
+		"api", apiAddress, "startupTaint", *startTaint)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -228,6 +240,7 @@ func runAgent(args []string) error {
 	metrics.CountEvents(a)
 	runner, err := agent.Start(ctx, a, agent.RunConfig{
 		NodeName: *nodeName, Resync: *resync, StaleAfter: *staleAfter, Kube: kube, Dynamic: dyn, Watcher: links, Log: log,
+		Reach: reach, StartupTaint: *startTaint,
 	})
 	if err != nil {
 		return err
