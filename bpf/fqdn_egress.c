@@ -27,6 +27,10 @@
  *
  * Every map entry carries the interface index, so one set of maps serves all
  * pods of the node and a pod only ever sees its own names and addresses.
+ *
+ * What was learned for a rule counts only while fqdn_live holds that rule with
+ * the port. So the agent takes a name or a port away with one delete or one
+ * write there, and never has to change an entry these programs also write.
  */
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -42,7 +46,7 @@
 #define MAX_PORTS    8
 #define MAX_ANSWERS  32		/* records of an answer that are read, and addresses kept; a power of two */
 #define MAX_CHAIN    8		/* the question and the aliases that lead from it; a power of two */
-#define MAX_STEPS    48		/* labels and compression pointers in one name */
+#define MAX_STEPS    136		/* labels and compression pointers in one name: 127 of the one, 8 of the other, the root */
 #define MAX_JUMPS    8		/* compression pointers in one name */
 #define SLOTS        4		/* rules that can vouch for one address and port at a time; a power of two */
 #define DNS_HDR      12
@@ -76,7 +80,10 @@ struct allow_key {
 };
 
 /* Several names can resolve to one address. Each rule that vouches for it has
- * a slot, so that a rule that goes away takes only its own word along. */
+ * a slot, so that a rule that goes away takes only its own word along. A slot
+ * counts while its time has not run out and its rule is in fqdn_live. With all
+ * slots taken by such rules, one more rule displaces the one whose time runs
+ * out first, and that one is back with its name's next lookup. */
 struct allow_val {
 	__u64 until[SLOTS];	/* clock() at which the slot stops counting; 0: empty */
 	__u32 rule[SLOTS];	/* the rule whose name the address was learned for */
@@ -103,12 +110,22 @@ struct query_key {
 	__be16 port;		/* the pod's source port */
 	__be16 id;
 	__u64 question;		/* a hash of the question's name, type and class */
+	__be32 resolver;	/* where it went: a client may ask several the same thing at once */
+	__u32 pad;
 };
 
 struct query_val {
 	__u64 asked;		/* clock() at which the query left */
-	__be32 resolver;	/* where it went */
-	__u32 pad;
+};
+
+/* A rule an interface has now, by its number. */
+struct live_key {
+	__u32 ifindex;
+	__u32 rule;
+};
+
+struct live_val {
+	__be16 ports[MAX_PORTS];	/* zero ends the list */
 };
 
 struct cidr_key {
@@ -151,9 +168,20 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } fqdn_names SEC(".maps");
 
-/* Addresses learned from DNS answers. A rule that goes away takes its slots
- * here and its flows in fqdn_flows with it: the agent removes them by the
- * rule's number. */
+/* The rules each interface has now, by number, with their ports. Written by the
+ * agent; an address learned for a rule opens nothing once the rule or the port
+ * is gone from here. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct live_key);
+	__type(value, struct live_val);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} fqdn_live SEC(".maps");
+
+/* Addresses learned from DNS answers. Only these programs write the entries of
+ * an interface that has a pod: the agent deletes those of interfaces that are
+ * gone and of addresses in a range that became denied. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 65536);
@@ -295,6 +323,25 @@ static __always_inline void count(__u32 idx)
 
 	if (v)
 		(*v)++;
+}
+
+/* Whether an interface still has a rule, for a port. Verified once, on its own:
+ * it is called from loops. */
+__attribute__((noinline)) int fqdn_alive(__u32 ifindex, __u32 rule, __u32 port)
+{
+	struct live_key lk = { .ifindex = ifindex, .rule = rule };
+	struct live_val *lv;
+	__u32 i;
+
+	if (!port)
+		return 0;
+	lv = bpf_map_lookup_elem(&fqdn_live, &lk);
+	if (!lv)
+		return 0;
+	for (i = 0; i < MAX_PORTS; i++)
+		if (lv->ports[i] == (__be16)port)
+			return 1;
+	return 0;
 }
 
 static __always_inline struct dns_work *work(void)
@@ -538,27 +585,54 @@ static long read_record(__u64 idx, void *arg)
 	return 0;
 }
 
-/* Gives a rule its slot of an address that is already known. */
-static __always_inline void vouch(struct allow_val *av, __u32 rule, __u64 until)
+/* What fqdn_vouch is told besides the entry: a function takes five arguments at most. */
+struct vouch_arg {
+	__u64 until;
+	__u64 now;
+	__u32 ifindex;
+	__u32 rule;
+	__u32 port;
+	__u32 pad;
+};
+
+/* Gives a rule its slot of an address that is already known. Answers for one
+ * pod can be read on several CPUs at once, so a slot is taken with a
+ * compare-and-swap: two rules never end up in one. Verified once, on its own,
+ * like fqdn_alive: it runs for every port of every address of an answer. */
+__attribute__((noinline)) int fqdn_vouch(struct allow_val *av, struct vouch_arg *a)
 {
 	__u64 least = ~0ULL;
-	__u32 i, victim = 0;
+	__u32 i, old, victim = 0;
 
+	if (!av || !a)
+		return 0;
 	for (i = 0; i < SLOTS; i++) {
-		if (av->until[i] && av->rule[i] == rule) {
+		if (av->rule[i] == a->rule) {
 			/* An earlier answer's promise holds as long as it said. */
-			if (av->until[i] < until)
-				av->until[i] = until;
-			return;
-		}
-		if (av->until[i] < least) {
-			least = av->until[i];
-			victim = i;
+			if (av->until[i] < a->until)
+				av->until[i] = a->until;
+			return 0;
 		}
 	}
-	/* An empty slot, or else the one that would have run out first. */
-	av->until[victim & (SLOTS - 1)] = until;
-	av->rule[victim & (SLOTS - 1)] = rule;
+	/* A slot that is empty, has run out, or belongs to a rule that is gone. */
+	for (i = 0; i < SLOTS; i++) {
+		old = av->rule[i];
+		if (old && av->until[i] >= a->now && fqdn_alive(a->ifindex, old, a->port)) {
+			if (av->until[i] < least) {
+				least = av->until[i];
+				victim = i;
+			}
+			continue;
+		}
+		if (__sync_val_compare_and_swap(&av->rule[i], old, a->rule) != old)
+			continue;	/* another answer took it this instant */
+		av->until[i] = a->until;
+		return 0;
+	}
+	/* Every slot holds a rule that counts: the one that runs out first gives way. */
+	av->rule[victim & (SLOTS - 1)] = a->rule;
+	av->until[victim & (SLOTS - 1)] = a->until;
+	return 0;
 }
 
 /* Stores one address of an answer that was read whole. */
@@ -569,6 +643,7 @@ static long keep_address(__u64 idx, void *arg)
 	struct allow_key ak = { .ifindex = w->ifindex };
 	struct cidr_key ck = { .prefixlen = 32 };
 	struct allow_val *av, fresh = {};
+	struct vouch_arg va = {};
 	__u64 until;
 	__u32 i, hold;
 	__u8 *deny;
@@ -592,15 +667,25 @@ static long keep_address(__u64 idx, void *arg)
 	until = w->now + hold * NS_PER_S;
 	fresh.until[0] = until;
 	fresh.rule[0] = w->rule;
+	va.until = until;
+	va.now = w->now;
+	va.ifindex = w->ifindex;
+	va.rule = w->rule;
 	for (i = 0; i < MAX_PORTS; i++) {
 		if (!w->ports[i])
 			break;
 		ak.port = w->ports[i];
 		av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
-		if (av)
-			vouch(av, w->rule, until);
-		else
-			bpf_map_update_elem(&fqdn_allowed, &ak, &fresh, BPF_ANY);
+		if (!av) {
+			/* Not over an entry another answer made meanwhile. */
+			if (!bpf_map_update_elem(&fqdn_allowed, &ak, &fresh, BPF_NOEXIST))
+				continue;
+			av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
+			if (!av)
+				continue;
+		}
+		va.port = ak.port;
+		fqdn_vouch(av, &va);
 	}
 	count(C_DNS_ADDRS);
 	return 0;
@@ -612,7 +697,7 @@ static __always_inline void learn_dns(struct __sk_buff *skb, struct dns_work *w,
 				      __be32 resolver, __u64 now)
 {
 	struct loop_arg a = { .skb = skb, .w = w };
-	struct query_key qk = { .ifindex = skb->ifindex, .port = pod_port };
+	struct query_key qk = { .ifindex = skb->ifindex, .port = pod_port, .resolver = resolver };
 	struct query_val *asked;
 	struct name_val *nv;
 	struct dns_hdr h;
@@ -633,7 +718,7 @@ static __always_inline void learn_dns(struct __sk_buff *skb, struct dns_work *w,
 	qk.id = h.id;
 	qk.question = w->question;
 	asked = bpf_map_lookup_elem(&fqdn_queries, &qk);
-	if (!asked || now - asked->asked > query_wait_ns || asked->resolver != resolver) {
+	if (!asked || now - asked->asked > query_wait_ns) {
 		count(C_DNS_UNSOLICITED);
 		return;
 	}
@@ -748,7 +833,7 @@ int fqdn_from_pod(struct __sk_buff *skb)
 		if (!w || !dns_message(skb, ip, udp, l4, w))
 			return TCX_NEXT;
 		qk.port = udp->source;
-		qv.resolver = addr;
+		qk.resolver = addr;
 		/* A standard query with one question. Anything else has no answer to learn from. */
 		if (bpf_skb_load_bytes(skb, w->base, &h, sizeof(h)) < 0)
 			return TCX_NEXT;
@@ -793,14 +878,18 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
 	if (!av)
 		return TCX_NEXT;
-	/* The rule whose word lasts longest is the one the flow goes by. */
+	/* Of the rules that still count, the one whose word lasts longest is the one
+	 * the flow goes by. */
 	for (i = 0; i < SLOTS; i++) {
-		if (av->until[i] > until) {
-			until = av->until[i];
-			fresh.rule = av->rule[i];
-		}
+		__u64 u = av->until[i];
+		__u32 rule = av->rule[i];
+
+		if (u < now || u <= until || !fqdn_alive(skb->ifindex, rule, tcp->dest))
+			continue;
+		until = u;
+		fresh.rule = rule;
 	}
-	if (until < now)
+	if (!until)
 		return TCX_NEXT;
 	touch(&fresh, tcp, now);
 	bpf_map_update_elem(&fqdn_flows, &fk, &fresh, BPF_ANY);

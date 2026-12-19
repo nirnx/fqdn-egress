@@ -1213,3 +1213,170 @@ func TestInterruptedReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A client that asks every resolver the same question at once, from one port and under one
+// id, as musl's does, learns from each of the answers.
+func TestSameQuestionToTwoResolvers(t *testing.T) {
+	h := load(t, nil)
+	if err := h.d.SetResolvers([]netip.Addr{resolver, resolver2}); err != nil {
+		t.Fatal(err)
+	}
+	h.rules(h.if1, "example.com", 443)
+	const id, port = 7, 41000
+	q := message(id, "example.com", 1, query)
+	h.fromPod(h.if1, udp(pod, resolver, port, 53, q))
+	h.fromPod(h.if1, udp(pod, resolver2, port, 53, q))
+	h.toPod(h.if1, udp(resolver, pod, 53, port, dns(id, "example.com", 1, 0, record{a: public, ttl: 60})))
+	if !h.connects(h.if1, public, 443) {
+		t.Error("the answer of the resolver that was asked first was not believed")
+	}
+	h.toPod(h.if1, udp(resolver2, pod, 53, port, dns(id, "example.com", 1, 0, record{a: public2, ttl: 60})))
+	if !h.connects(h.if1, public2, 443) {
+		t.Error("the answer of the resolver that was asked second was not believed")
+	}
+	// Each query was good for one answer.
+	h.toPod(h.if1, udp(resolver, pod, 53, port, dns(id, "example.com", 1, 0, record{a: public3, ttl: 60})))
+	if h.connects(h.if1, public3, 443) {
+		t.Error("a second answer to one query was believed")
+	}
+}
+
+// Only the question is held to the sixteen labels a rule can have: an alias may lead to a
+// name of as many labels as a name can have.
+func TestLongAliasTarget(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	for i, labels := range []int{48, 62, 126} {
+		long := strings.Repeat("a.", labels-1) + "b"
+		to := netip.AddrFrom4([4]byte{198, 51, 100, byte(40 + i)})
+		h.resolve(h.if1, "example.com", record{cname: long, ttl: 60}, record{a: to, ttl: 60})
+		if !h.connects(h.if1, to, 443) {
+			t.Errorf("an alias to a name of %d labels taught nothing", labels)
+		}
+	}
+	if n := h.counter("dns_answers_unparsed"); n != 0 {
+		t.Errorf("%d answers could not be read", n)
+	}
+}
+
+// A name that leaves the rules takes what it opened along at once, and does not get it back
+// when it returns: the name that returns is a new rule, and has to see an answer of its own.
+// A port that returns to a rule that stayed counts again for what the rule had learned.
+func TestWhatReturnsToTheRules(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443, 8443)
+	h.rules(h.if1, "example.com example.org", 443, 8443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	h.resolve(h.if1, "example.org", record{a: public2, ttl: 3600})
+
+	h.rules(h.if1, "example.org", 443, 8443)
+	if h.connects(h.if1, public, 443) {
+		t.Fatal("what a removed name had opened is still passed")
+	}
+	h.rules(h.if1, "example.com example.org", 443, 8443)
+	if h.connects(h.if1, public, 443) {
+		t.Error("an address learned under a rule that was removed counts for the rule that took its name")
+	}
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 60})
+	if !h.connects(h.if1, public, 443) {
+		t.Error("the name that returned did not learn from its own answer")
+	}
+
+	pat := func(s string) dnsname.Pattern { p, _ := dnsname.Parse(s); return p }
+	both := pat("example.com")
+	if _, err := h.d.SetNames(h.if1, policy.Rules{both: {443, 8443}, pat("example.org"): {443}}); err != nil {
+		t.Fatal(err)
+	}
+	if h.connects(h.if1, public2, 8443) || !h.connects(h.if1, public2, 443) {
+		t.Fatal("a port that left a rule is still passed, or the one that stayed is not")
+	}
+	if _, err := h.d.SetNames(h.if1, policy.Rules{both: {443, 8443}, pat("example.org"): {443, 8443}}); err != nil {
+		t.Fatal(err)
+	}
+	if !h.connects(h.if1, public2, 8443) {
+		t.Error("a port that returned to its rule does not count for the address the rule had learned")
+	}
+}
+
+// Which rules are in force is kept in a map of its own, written with every change of the
+// rules. An agent that starts makes it what the names say, whatever it finds there.
+func TestRulesInForceAreRebuilt(t *testing.T) {
+	h := load(t, nil)
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+
+	var (
+		k    fqdnLiveKey
+		v    fqdnLiveVal
+		keys []fqdnLiveKey
+	)
+	it := h.d.maps.FqdnLive.Iterate()
+	for it.Next(&k, &v) {
+		keys = append(keys, k)
+	}
+	if err := it.Err(); err != nil || len(keys) != 1 {
+		t.Fatalf("rules in force: %v %v, want the one", keys, err)
+	}
+	// An agent that stopped halfway: a rule whose name is there is not in force, and one
+	// that is in force has no name.
+	if err := h.d.maps.FqdnLive.Delete(&keys[0]); err != nil {
+		t.Fatal(err)
+	}
+	stray := fqdnLiveKey{Ifindex: h.if1, Rule: keys[0].Rule + 1}
+	if err := h.d.maps.FqdnLive.Put(&stray, &v); err != nil {
+		t.Fatal(err)
+	}
+	if h.connects(h.if1, public, 443) {
+		t.Fatal("a rule that is not in force still opens what it learned")
+	}
+	second, err := Load(h.d.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if second.Reset {
+		t.Fatal("the maps were replaced")
+	}
+	if !h.connects(h.if1, public, 443) {
+		t.Error("the rule is not in force again after the agent started")
+	}
+	if err := h.d.maps.FqdnLive.Lookup(&stray, &v); err == nil {
+		t.Error("a rule without a name is still in force after the agent started")
+	}
+	// The same rule as before, so what it had learned is its own.
+	if got := second.Rules(h.if1); fmt.Sprint(got) != "map[example.com:[443]]" {
+		t.Errorf("Rules = %v", got)
+	}
+}
+
+// As many ranges as there may be can be replaced by as many others: the map has room for
+// both sets while one takes the other's place.
+func TestManyDeniedRanges(t *testing.T) {
+	h := load(t, nil)
+	ranges := func(first byte, n int) []netip.Prefix {
+		var out []netip.Prefix
+		for i := 0; i < n; i++ {
+			out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{first, byte(i), 0, 0}), 16))
+		}
+		return out
+	}
+	if err := h.d.SetDenied(ranges(20, MaxRanges), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.d.SetDenied(ranges(30, MaxRanges-1), []netip.Prefix{netip.MustParsePrefix("30.0.5.0/24")}); err != nil {
+		t.Fatalf("as many ranges in place of as many others: %v", err)
+	}
+	if err := h.d.SetDenied(ranges(40, MaxRanges+1), nil); err == nil {
+		t.Fatal("more ranges than there may be were accepted")
+	}
+	// What was refused changed nothing.
+	h.rules(h.if1, "example.com", 443)
+	in, out, excepted := netip.MustParseAddr("30.7.1.1"), netip.MustParseAddr("40.7.1.1"), netip.MustParseAddr("30.0.5.9")
+	h.resolve(h.if1, "example.com", record{a: in, ttl: 60}, record{a: out, ttl: 60}, record{a: excepted, ttl: 60})
+	if h.connects(h.if1, in, 443) {
+		t.Error("an address in a denied range was learned")
+	}
+	if !h.connects(h.if1, out, 443) || !h.connects(h.if1, excepted, 443) {
+		t.Error("an address outside the denied ranges, or in an exception, was not learned")
+	}
+}

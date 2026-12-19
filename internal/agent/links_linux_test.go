@@ -94,4 +94,9 @@ func TestFind(t *testing.T) {
 	if _, ok, err := h.Find(namespace, "another", ip); ok || err != nil {
 		t.Errorf("a pod with a routed address and no interface of its name: %v %v", ok, err)
 	}
+	// A pod's address routed over an interface that is not named with the prefix: the agent
+	// was told the wrong prefix, and waiting would not end.
+	if _, ok, err := h.Find(namespace, "another", other); ok || err == nil {
+		t.Errorf("a pod whose address is routed over an interface of another prefix: %v %v, want an error", ok, err)
+	}
 }

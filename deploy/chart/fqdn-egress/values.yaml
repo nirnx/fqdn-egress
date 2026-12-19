@@ -20,6 +20,7 @@ resolvers: []
 # left to the NetworkPolicies.
 deniedCIDRs: []
 # Exceptions inside the denied ranges, for instance the subnets that hold VPC endpoints.
+# At most 128 ranges and exceptions together.
 allowedCIDRs: []
 
 # The AWS VPC CNI's prefix of pods' host interfaces (AWS_VPC_K8S_CNI_VETHPREFIX). The agent

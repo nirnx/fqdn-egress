@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -41,6 +42,17 @@ func (h *HostLinks) Find(namespace, name string, ip netip.Addr) (Link, bool, err
 	l, err := netlink.LinkByName(want)
 	var missing netlink.LinkNotFoundError
 	if errors.As(err, &missing) {
+		// A pod that has an address has an interface, and the host a route to the address
+		// over it. A route over an interface that is not named with the prefix says this
+		// agent looks for names the CNI does not give: an error, not something to wait for.
+		if ip.IsValid() {
+			if routed, ok, rerr := routeTo(ip); rerr == nil && ok {
+				if other, lerr := netlink.LinkByIndex(routed); lerr == nil && !strings.HasPrefix(other.Attrs().Name, h.Prefix) {
+					return Link{}, false, fmt.Errorf("the route to the pod's address %s leads over %s, while the agent looks for %s: is -veth-prefix (%q) the VPC CNI's AWS_VPC_K8S_CNI_VETHPREFIX?",
+						ip, other.Attrs().Name, want, h.Prefix)
+				}
+			}
+		}
 		return Link{}, false, nil
 	}
 	if err != nil {

@@ -6,8 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"math/bits"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -88,6 +88,7 @@ func Load(opts Options) (*Datapath, error) {
 		}
 	}
 	spec.Maps["fqdn_names"].MaxEntries = opts.MaxNames
+	spec.Maps["fqdn_live"].MaxEntries = opts.MaxNames
 	spec.Maps["fqdn_allowed"].MaxEntries = opts.MaxAddresses
 	spec.Maps["fqdn_flows"].MaxEntries = opts.MaxFlows
 
@@ -188,6 +189,7 @@ func Open(pinPath string) (*Datapath, error) {
 	d := &Datapath{opts: Options{PinPath: pinPath}}
 	for name, m := range map[string]**ebpf.Map{
 		"fqdn_names":     &d.maps.FqdnNames,
+		"fqdn_live":      &d.maps.FqdnLive,
 		"fqdn_allowed":   &d.maps.FqdnAllowed,
 		"fqdn_flows":     &d.maps.FqdnFlows,
 		"fqdn_queries":   &d.maps.FqdnQueries,
@@ -255,7 +257,12 @@ func (d *Datapath) openState() error {
 		}
 		d.names[k.Ifindex][k] = v
 	}
-	return it.Err()
+	if err := it.Err(); err != nil {
+		return err
+	}
+	// The rules that count are the ones in the names map: a run that stopped between the two
+	// writes, or an earlier version that had no such map, left them apart.
+	return d.syncLive()
 }
 
 // Close lets go of the maps and programs. Programs that are attached keep running, and what
@@ -331,19 +338,35 @@ func (d *Datapath) ours(ifindex int, attach ebpf.AttachType) ([]ebpf.ProgramID, 
 
 // Attach makes sure this run's two programs are on the interface, ahead of everything else
 // on its tcx hooks. A program of an earlier run is replaced in place, so no packet meets a
-// hook without one. When the second hook fails, a program this call put on the first comes
-// off again: an interface has both or, of this run, neither.
+// hook without one. When the second hook fails, the first is put back as it was: a program
+// this call added comes off, and one it replaced returns. An interface has both programs of
+// this run or neither, never one of each run, which may not share their maps.
 func (d *Datapath) Attach(ifindex int) (err error) {
 	if d.progs == nil {
 		return errors.New("opened without programs")
 	}
-	var added []ebpf.AttachType
+	type swap struct {
+		attach ebpf.AttachType
+		old    ebpf.ProgramID
+	}
+	var (
+		added   []ebpf.AttachType
+		swapped []swap
+	)
 	defer func() {
 		if err == nil {
 			return
 		}
 		for _, attach := range added {
 			_ = d.detach(ifindex, attach, d.ids[attach])
+		}
+		for _, s := range swapped {
+			back := link.RawAttachProgramOptions{Target: ifindex, Program: d.gens[s.old].prog, Attach: s.attach,
+				Anchor: link.ReplaceProgram(d.progs[s.attach])}
+			if link.RawAttachProgram(back) != nil {
+				// Not even that: better no program of ours on the hook than half of two runs.
+				_ = d.detach(ifindex, s.attach, d.ids[s.attach])
+			}
 		}
 	}()
 	for _, attach := range hooks {
@@ -364,14 +387,18 @@ func (d *Datapath) Attach(ifindex int) (err error) {
 		if !have {
 			opts := link.RawAttachProgramOptions{Target: ifindex, Program: prog, Attach: attach, Anchor: link.Head()}
 			replaced := len(old) > 0
+			var was ebpf.ProgramID
 			if replaced {
-				opts.Anchor = link.ReplaceProgram(d.gens[old[0]].prog)
+				was = old[0]
+				opts.Anchor = link.ReplaceProgram(d.gens[was].prog)
 				old = old[1:]
 			}
 			if err := link.RawAttachProgram(opts); err != nil {
 				return fmt.Errorf("%s: %w", hookName(attach), err)
 			}
-			if !replaced {
+			if replaced {
+				swapped = append(swapped, swap{attach, was})
+			} else {
 				added = append(added, attach)
 			}
 		}
@@ -523,25 +550,34 @@ func addrOf(v uint32) netip.Addr {
 	return netip.AddrFrom4(b)
 }
 
-// ruleNumber is what the programs write beside everything they learn or pass through a
-// rule, so that the rule can take it along when it goes. It is a hash of the rule's name: the
-// same after a restart, and two rules of one pod sharing a number would only mean that
-// removing one also cuts what the other had opened.
-func ruleNumber(k fqdnNameKey) uint32 {
-	h := fnv.New32a()
-	h.Write([]byte{k.Wildcard})
-	h.Write(k.Name[:])
-	return h.Sum32()
-}
-
-func nameEntries(ifindex uint32, rules policy.Rules) map[fqdnNameKey]fqdnNameVal {
+// nameEntries is what the names map should hold for an interface.
+//
+// Each rule has a number, which the programs write beside everything they learn or pass
+// through it; fqdn_live says which numbers count. A rule keeps its number while it is there,
+// through restarts and changes of its ports. A new rule gets a number no rule of the
+// interface has, drawn at random: a name that left and comes back is a new rule, and what
+// the old one had learned stays void.
+func (d *Datapath) nameEntries(ifindex uint32, rules policy.Rules) map[fqdnNameKey]fqdnNameVal {
+	have := d.names[ifindex]
+	used := map[uint32]bool{0: true}
+	for _, v := range have {
+		used[v.Rule] = true
+	}
 	out := make(map[fqdnNameKey]fqdnNameVal, len(rules))
 	for pat, ports := range rules {
 		k := fqdnNameKey{Ifindex: ifindex, Name: pat.Wire()}
 		if pat.Wildcard {
 			k.Wildcard = 1
 		}
-		v := fqdnNameVal{Rule: ruleNumber(k)}
+		var v fqdnNameVal
+		if old, ok := have[k]; ok {
+			v.Rule = old.Rule
+		} else {
+			for used[v.Rule] {
+				v.Rule = rand.Uint32()
+			}
+			used[v.Rule] = true
+		}
 		for i, p := range ports {
 			if i == len(v.Ports) {
 				break
@@ -572,11 +608,13 @@ type gone struct {
 // there takes along the addresses learned for it and the flows opened through it; revoked
 // says how many names or ports that was. The rest of the pod's connections go on.
 //
-// What goes, goes first: nothing new is learned for it while the rest is done, and a map
-// that is full has room for what comes. When this fails halfway, what was taken away stays
-// away, and Collect removes whatever of it this did not get to.
+// A rule or a port stops counting with one write to fqdn_live: the programs ask that map
+// before they let an address open a connection, so nothing has to be found in the addresses
+// and changed there, where the programs write too. The flows that were open are deleted.
+// What goes, goes first. When this fails halfway, what was taken away stays away, and
+// Collect sets right whatever of the rest this did not get to.
 func (d *Datapath) SetNames(ifindex uint32, rules policy.Rules) (revoked int, err error) {
-	want := nameEntries(ifindex, rules)
+	want := d.nameEntries(ifindex, rules)
 	have := d.names[ifindex]
 	var lost []gone
 	for k, old := range have {
@@ -587,30 +625,45 @@ func (d *Datapath) SetNames(ifindex uint32, rules policy.Rules) (revoked int, er
 			}
 			delete(have, k)
 			lost = append(lost, gone{rule: old.Rule})
+			lk := fqdnLiveKey{Ifindex: ifindex, Rule: old.Rule}
+			if err := d.maps.FqdnLive.Delete(&lk); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				return d.revoke(ifindex, lost, fmt.Errorf("retiring a rule: %w", err))
+			}
 			continue
 		}
 		if old == v {
 			continue
 		}
-		if err := d.maps.FqdnNames.Put(&k, &v); err != nil {
-			return d.revoke(ifindex, lost, fmt.Errorf("writing a name: %w", err))
+		// The ports changed. The ones that left stop counting before the name says so.
+		if err := d.putLive(ifindex, v); err != nil {
+			return d.revoke(ifindex, lost, err)
 		}
-		have[k] = v
 		for _, p := range old.Ports {
 			if p != 0 && !hasPort(v, p) {
 				lost = append(lost, gone{rule: old.Rule, port: p})
 			}
 		}
+		if err := d.maps.FqdnNames.Put(&k, &v); err != nil {
+			return d.revoke(ifindex, lost, fmt.Errorf("writing a name: %w", err))
+		}
+		have[k] = v
 	}
 	for k, v := range want {
 		if _, ok := have[k]; ok {
 			continue
 		}
-		if err := d.maps.FqdnNames.Put(&k, &v); err != nil {
+		// The rule counts before the name can teach anything, so nothing learned waits.
+		err := d.putLive(ifindex, v)
+		if err == nil {
+			if err = d.maps.FqdnNames.Put(&k, &v); err != nil {
+				err = fmt.Errorf("writing a name: %w", err)
+			}
+		}
+		if err != nil {
 			if len(have) == 0 {
 				delete(d.names, ifindex)
 			}
-			return d.revoke(ifindex, lost, fmt.Errorf("writing a name: %w", err))
+			return d.revoke(ifindex, lost, err)
 		}
 		if have == nil {
 			have = map[fqdnNameKey]fqdnNameVal{}
@@ -624,8 +677,51 @@ func (d *Datapath) SetNames(ifindex uint32, rules policy.Rules) (revoked int, er
 	return d.revoke(ifindex, lost, nil)
 }
 
-// revoke removes what the rules and ports in lost had opened on an interface. cause is an
-// error that stopped the caller; it is returned with whatever goes wrong here.
+func (d *Datapath) putLive(ifindex uint32, v fqdnNameVal) error {
+	lk := fqdnLiveKey{Ifindex: ifindex, Rule: v.Rule}
+	lv := fqdnLiveVal{Ports: v.Ports}
+	if err := d.maps.FqdnLive.Put(&lk, &lv); err != nil {
+		return fmt.Errorf("writing a rule: %w", err)
+	}
+	return nil
+}
+
+// syncLive makes fqdn_live hold exactly the rules of the names this knows. What should not
+// be there goes first.
+func (d *Datapath) syncLive() error {
+	if d.maps.FqdnLive == nil {
+		return nil
+	}
+	want := map[fqdnLiveKey]fqdnLiveVal{}
+	for ifindex, names := range d.names {
+		for _, v := range names {
+			want[fqdnLiveKey{Ifindex: ifindex, Rule: v.Rule}] = fqdnLiveVal{Ports: v.Ports}
+		}
+	}
+	have := map[fqdnLiveKey]fqdnLiveVal{}
+	if _, err := deleteWhere(d.maps.FqdnLive, func(k *fqdnLiveKey, v *fqdnLiveVal) bool {
+		if _, ok := want[*k]; !ok {
+			return true
+		}
+		have[*k] = *v
+		return false
+	}); err != nil {
+		return err
+	}
+	for k, v := range want {
+		if have[k] == v {
+			continue
+		}
+		if err := d.maps.FqdnLive.Put(&k, &v); err != nil {
+			return fmt.Errorf("writing a rule: %w", err)
+		}
+	}
+	return nil
+}
+
+// revoke deletes the flows that the rules and ports in lost had opened on an interface;
+// their addresses stopped counting when fqdn_live was written. cause is an error that
+// stopped the caller; it is returned with whatever goes wrong here.
 func (d *Datapath) revoke(ifindex uint32, lost []gone, cause error) (int, error) {
 	if len(lost) == 0 {
 		return 0, cause
@@ -638,23 +734,10 @@ func (d *Datapath) revoke(ifindex uint32, lost []gone, cause error) (int, error)
 		}
 		return false
 	}
-	_, err := d.editAllowed(func(k *fqdnAllowKey, v *fqdnAllowVal) bool {
-		if k.Ifindex != ifindex {
-			return false
-		}
-		changed := false
-		for i := range v.Until {
-			if v.Until[i] != 0 && hit(v.Rule[i], k.Port) {
-				v.Until[i], v.Rule[i] = 0, 0
-				changed = true
-			}
-		}
-		return changed
-	})
-	_, ferr := deleteWhere(d.maps.FqdnFlows, func(k *fqdnFlowKey, v *fqdnFlowVal) bool {
+	_, err := deleteWhere(d.maps.FqdnFlows, func(k *fqdnFlowKey, v *fqdnFlowVal) bool {
 		return k.Ifindex == ifindex && hit(v.Rule, k.PeerPort)
 	})
-	return len(lost), errors.Join(cause, err, ferr)
+	return len(lost), errors.Join(cause, err)
 }
 
 // Names is how many rules an interface has.
@@ -725,52 +808,6 @@ func deleteWhere[K, V any](m *ebpf.Map, match func(*K, *V) bool) (kept int, err 
 	return kept, nil
 }
 
-// editAllowed goes over the learned addresses. edit empties the slots of an entry that
-// should go and reports whether the entry has to be written back for it; an entry with no
-// slot left is deleted either way. As in deleteWhere, an entry is read again right before
-// it is changed.
-func (d *Datapath) editAllowed(edit func(*fqdnAllowKey, *fqdnAllowVal) bool) (kept int, err error) {
-	var (
-		k      fqdnAllowKey
-		v      fqdnAllowVal
-		empty  fqdnAllowVal
-		marked []fqdnAllowKey
-	)
-	it := d.maps.FqdnAllowed.Iterate()
-	for it.Next(&k, &v) {
-		if edit(&k, &v) || v.Until == empty.Until {
-			marked = append(marked, k)
-		} else {
-			kept++
-		}
-	}
-	if err := it.Err(); err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
-		return kept, err
-	}
-	for i := range marked {
-		if err := d.maps.FqdnAllowed.Lookup(&marked[i], &v); err != nil {
-			if errors.Is(err, ebpf.ErrKeyNotExist) {
-				continue
-			}
-			return kept, err
-		}
-		changed := edit(&marked[i], &v)
-		switch {
-		case v.Until == empty.Until:
-			err = d.maps.FqdnAllowed.Delete(&marked[i])
-		case changed:
-			kept++
-			err = d.maps.FqdnAllowed.Update(&marked[i], &v, ebpf.UpdateExist)
-		default:
-			kept++
-		}
-		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return kept, err
-		}
-	}
-	return kept, nil
-}
-
 // Claim says whose an interface's entries are from here on. When the maps hold entries of
 // that interface for anyone else, as they can after a restart of the agent during which the
 // pod was replaced, those are forgotten first: purged says so. owner is any 16 bytes that
@@ -795,15 +832,23 @@ func (d *Datapath) Claim(ifindex uint32, owner [16]byte) (purged bool, err error
 	return purged, d.maps.FqdnOwners.Put(&ifindex, &v)
 }
 
+// Owner is whose an interface's entries are, as Claim was last told.
+func (d *Datapath) Owner(ifindex uint32) (owner [16]byte, known bool, err error) {
+	var have fqdnOwnerVal
+	err = d.maps.FqdnOwners.Lookup(&ifindex, &have)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return owner, false, nil
+	}
+	if err != nil {
+		return owner, false, err
+	}
+	return have.Id, true, nil
+}
+
 // Purge forgets everything about an interface: rules, addresses, flows, queries, owner.
 func (d *Datapath) Purge(ifindex uint32) error {
 	_, err := d.SetNames(ifindex, nil)
-	_, aerr := d.editAllowed(func(k *fqdnAllowKey, v *fqdnAllowVal) bool {
-		if k.Ifindex == ifindex {
-			*v = fqdnAllowVal{}
-		}
-		return false
-	})
+	_, aerr := deleteWhere(d.maps.FqdnAllowed, func(k *fqdnAllowKey, _ *fqdnAllowVal) bool { return k.Ifindex == ifindex })
 	_, ferr := deleteWhere(d.maps.FqdnFlows, func(k *fqdnFlowKey, _ *fqdnFlowVal) bool { return k.Ifindex == ifindex })
 	_, qerr := deleteWhere(d.maps.FqdnQueries, func(k *fqdnQueryKey, _ *fqdnQueryVal) bool { return k.Ifindex == ifindex })
 	oerr := d.maps.FqdnOwners.Delete(&ifindex)
@@ -813,13 +858,42 @@ func (d *Datapath) Purge(ifindex uint32) error {
 	return errors.Join(err, aerr, ferr, qerr, oerr)
 }
 
-// Collect deletes what has expired, everything that belongs to an interface live does not
-// know, and every address and flow that the rules of now do not account for: one whose rule
-// or port has left its interface's rules, or whose address lies in a denied range. The
-// programs ignore expired entries by themselves. The last part is what makes taking a
-// permission away final: SetNames removes what a rule had opened, but it can fail halfway,
-// the agent can stop in the middle of it, and a program that was already running can write
-// an entry after SetNames looked. Whatever is left is gone after the next collection.
+// vouched says whether a rule of an interface has a port now.
+func (d *Datapath) vouched() func(ifindex, rule uint32, port uint16) bool {
+	current := make(map[fqdnLiveKey]fqdnNameVal, len(d.names))
+	for ifindex, names := range d.names {
+		for _, v := range names {
+			current[fqdnLiveKey{Ifindex: ifindex, Rule: v.Rule}] = v
+		}
+	}
+	return func(ifindex, rule uint32, port uint16) bool {
+		v, ok := current[fqdnLiveKey{Ifindex: ifindex, Rule: rule}]
+		return ok && port != 0 && hasPort(v, port)
+	}
+}
+
+// counts says whether an address still opens connections: one of its slots has time left
+// and a rule that is there.
+func counts(k *fqdnAllowKey, v *fqdnAllowVal, now uint64, vouched func(ifindex, rule uint32, port uint16) bool) bool {
+	for i := range v.Until {
+		if v.Until[i] >= now && vouched(k.Ifindex, v.Rule[i], k.Port) {
+			return true
+		}
+	}
+	return false
+}
+
+// Collect tidies the maps and makes taking a permission away final.
+//
+// It forgets everything of an interface live does not know, sets fqdn_live to the rules of
+// now (SetNames can fail halfway, and the agent can stop in the middle of it), and deletes
+// the flows that have run out or that the rules of now do not account for, and the
+// addresses and flows in a denied range.
+//
+// An address whose time has run out or whose rule is gone is left where it is: the programs
+// do not count it, they take its place when they need one, and the map drops what was used
+// least when it is full. Deleting it here could delete what a program renewed that instant.
+// Usage counts the addresses that still open connections.
 func (d *Datapath) Collect(live func(ifindex uint32) bool) (Usage, error) {
 	var u Usage
 	now := monotonic()
@@ -830,45 +904,28 @@ func (d *Datapath) Collect(live func(ifindex uint32) bool) (Usage, error) {
 			}
 		}
 	}
-	// The ports each rule of each interface has now.
-	current := make(map[uint32]map[uint32][]fqdnNameVal, len(d.names))
-	for ifindex, names := range d.names {
+	for _, names := range d.names {
 		u.Names += len(names)
-		byRule := make(map[uint32][]fqdnNameVal, len(names))
-		for _, v := range names {
-			byRule[v.Rule] = append(byRule[v.Rule], v)
-		}
-		current[ifindex] = byRule
 	}
-	vouched := func(ifindex, rule uint32, port uint16) bool {
-		for _, v := range current[ifindex][rule] {
-			if hasPort(v, port) {
-				return true
-			}
+	if err := d.syncLive(); err != nil {
+		return u, err
+	}
+	vouched := d.vouched()
+
+	// No program writes the addresses of an interface that is gone, nor an address in a
+	// denied range: those can be deleted.
+	if _, err := deleteWhere(d.maps.FqdnAllowed, func(k *fqdnAllowKey, v *fqdnAllowVal) bool {
+		if !live(k.Ifindex) || d.isDenied(k.Addr) {
+			return true
+		}
+		if counts(k, v, now, vouched) {
+			u.Addresses++
 		}
 		return false
-	}
-
-	var err error
-	if u.Addresses, err = d.editAllowed(func(k *fqdnAllowKey, v *fqdnAllowVal) bool {
-		dead := !live(k.Ifindex) || d.isDenied(k.Addr)
-		changed := false
-		for i := range v.Until {
-			switch {
-			case v.Until[i] == 0:
-			case dead || !vouched(k.Ifindex, v.Rule[i], k.Port):
-				v.Until[i], v.Rule[i] = 0, 0
-				changed = true
-			case v.Until[i] < now:
-				// Run out: the programs take the slot when they need one. Writing the
-				// entry back for it alone could undo what they wrote meanwhile.
-				v.Until[i], v.Rule[i] = 0, 0
-			}
-		}
-		return changed
 	}); err != nil {
 		return u, err
 	}
+	var err error
 	if u.Flows, err = deleteWhere(d.maps.FqdnFlows, func(k *fqdnFlowKey, f *fqdnFlowVal) bool {
 		return !live(k.Ifindex) || f.Expires <= now || !vouched(k.Ifindex, f.Rule, k.PeerPort) || d.isDenied(k.PeerAddr)
 	}); err != nil {
@@ -931,6 +988,11 @@ func (d *Datapath) SetDenied(denied, exceptions []netip.Prefix) error {
 			want[k] = value
 		}
 	}
+	// The map holds twice this, so that the ranges of before and of now fit in it together
+	// while one set replaces the other.
+	if len(want) > MaxRanges {
+		return fmt.Errorf("%d denied ranges and exceptions: at most %d", len(want), MaxRanges)
+	}
 	// What is denied first, then what is no longer: in between, more is refused, not less.
 	for k, v := range want {
 		if err := d.maps.FqdnDenied.Put(&k, &v); err != nil {
@@ -954,12 +1016,8 @@ func (d *Datapath) SetDenied(denied, exceptions []netip.Prefix) error {
 	}
 	slices.SortFunc(d.deniedBits, func(a, b uint32) int { return int(b) - int(a) })
 
-	if _, err := d.editAllowed(func(k *fqdnAllowKey, v *fqdnAllowVal) bool {
-		if d.isDenied(k.Addr) {
-			*v = fqdnAllowVal{}
-		}
-		return false
-	}); err != nil {
+	// The programs no longer learn these, so nothing renews an entry while it is deleted.
+	if _, err := deleteWhere(d.maps.FqdnAllowed, func(k *fqdnAllowKey, _ *fqdnAllowVal) bool { return d.isDenied(k.Addr) }); err != nil {
 		return err
 	}
 	_, err := deleteWhere(d.maps.FqdnFlows, func(k *fqdnFlowKey, _ *fqdnFlowVal) bool { return d.isDenied(k.PeerAddr) })
@@ -1017,9 +1075,15 @@ func (d *Datapath) Snapshot() (Snapshot, error) {
 		f  fqdnFlowVal
 	)
 	now := monotonic()
+	vouched := d.vouched()
 	it := d.maps.FqdnAllowed.Iterate()
 	for it.Next(&k, &v) {
-		until := slices.Max(v.Until[:])
+		var until uint64
+		for i := range v.Until {
+			if v.Until[i] >= now && v.Until[i] > until && vouched(k.Ifindex, v.Rule[i], k.Port) {
+				until = v.Until[i]
+			}
+		}
 		if until == 0 {
 			continue
 		}

@@ -14,6 +14,7 @@ type Metrics struct {
 	reconciles *prometheus.CounterVec
 	revoked    prometheus.Counter
 	pods       prometheus.Gauge
+	uncovered  prometheus.Gauge
 	entries    *prometheus.GaugeVec
 	policies   *prometheus.GaugeVec
 	attach     prometheus.Histogram
@@ -36,6 +37,10 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 		pods: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "fqdn_egress_pods",
 			Help: "Pods of this node that carry the programs.",
+		}),
+		uncovered: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "fqdn_egress_pods_uncovered",
+			Help: "Pods of this node that a policy selects and that do not carry the programs: their interface cannot be found though they have an address, or the rules or programs could not be put on it. Nothing is in force for such a pod.",
 		}),
 		entries: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "fqdn_egress_map_entries",
@@ -74,7 +79,7 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 	for _, state := range []string{"valid", "invalid"} {
 		m.policies.WithLabelValues(state).Set(0)
 	}
-	m.Registry.MustRegister(m.reconciles, m.revoked, m.pods, m.entries, m.policies, m.attach, m.policyErrors, m.policyStale, capacity, info,
+	m.Registry.MustRegister(m.reconciles, m.revoked, m.pods, m.uncovered, m.entries, m.policies, m.attach, m.policyErrors, m.policyStale, capacity, info,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

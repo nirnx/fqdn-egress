@@ -50,9 +50,9 @@ spec:
                         pattern: '^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$'
                       x-kubernetes-validations:
                         - rule: >-
-                            self.all(k, size(k) <= 317 &&
+                            self.all(k, size(k) <= 317 && k.indexOf('/') <= 253 &&
                             k.matches('^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'))
-                          message: every key must be a label key
+                          message: every key must be a label key, with a prefix of at most 253 characters
                     matchExpressions:
                       type: array
                       maxItems: 32
@@ -64,6 +64,9 @@ spec:
                             type: string
                             maxLength: 317
                             pattern: '^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'
+                            x-kubernetes-validations:
+                              - rule: self.indexOf('/') <= 253
+                                message: a label key's prefix has at most 253 characters
                           operator:
                             type: string
                             enum: [In, NotIn, Exists, DoesNotExist]

@@ -22,13 +22,17 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      # Build metadata ("+...") is refused: an image tag cannot carry it.
+      # Build metadata ("+...") is refused: an image tag cannot carry it. A number in the
+      # pre-release part has no leading zero, as semantic versions have it: Helm refuses a
+      # chart version that has one, and the image would be out by then.
       - name: A release tag is a version
         if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          number='(0|[1-9][0-9]*)'
+          part="($number|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+          version="^v$number\\.$number\\.$number(-$part(\\.$part)*)?\$"
           if ! [[ "$TAG" =~ $version ]]; then
             echo "::error::$TAG is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE"
             exit 1

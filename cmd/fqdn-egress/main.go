@@ -296,7 +296,7 @@ func runStatus(args []string) error {
 			if p.Pod != *pod {
 				continue
 			}
-			fmt.Fprintf(w, "POD\t%s\nINTERFACE\t%s (%d)\nSINCE\t%s\nFLOWS\t%d\n", p.Pod, p.Interface, p.Ifindex, p.Since.Format(time.RFC3339), p.Flows)
+			fmt.Fprintf(w, "POD\t%s\nINTERFACE\t%s (%d)\nPROGRAMS\t%s\nSINCE\t%s\nFLOWS\t%d\n", p.Pod, p.Interface, p.Ifindex, programs(p.Attached), p.Since.Format(time.RFC3339), p.Flows)
 			if p.Problems != "" {
 				fmt.Fprintf(w, "PROBLEMS\t%s\n", p.Problems)
 			}
@@ -315,11 +315,19 @@ func runStatus(args []string) error {
 			}
 			return nil
 		}
+		for _, p := range st.WithoutInterface {
+			if p.Pod == *pod {
+				return fmt.Errorf("a policy selects %s, but the agent has found no interface for it since %s: nothing is in force for it", p.Pod, p.Since.Format(time.RFC3339))
+			}
+		}
 		return fmt.Errorf("the agent has no programs on a pod %s", *pod)
 	}
-	fmt.Fprintln(w, "POD\tINTERFACE\tNAMES\tADDRESSES\tFLOWS")
+	fmt.Fprintln(w, "POD\tINTERFACE\tPROGRAMS\tNAMES\tADDRESSES\tFLOWS")
 	for _, p := range st.Pods {
-		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\n", p.Pod, p.Interface, len(p.Rules), len(p.Addresses), p.Flows)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\n", p.Pod, p.Interface, programs(p.Attached), len(p.Rules), len(p.Addresses), p.Flows)
+	}
+	for _, p := range st.WithoutInterface {
+		fmt.Fprintf(w, "%s\t%s\t%s\t-\t-\t-\n", p.Pod, "NOT FOUND", programs(false))
 	}
 	// The rows above are read now; these totals are of the last sweep, so they trail a little.
 	fmt.Fprintf(w, "\nMAPS AT THE LAST SWEEP\tnames %d\taddresses %d\tflows %d\n\n", st.Usage.Names, st.Usage.Addresses, st.Usage.Flows)
@@ -327,6 +335,14 @@ func runStatus(args []string) error {
 		fmt.Fprintf(w, "%s\t%d\n", name, st.Counters[name])
 	}
 	return nil
+}
+
+// programs says whether a pod carries them.
+func programs(attached bool) string {
+	if attached {
+		return "attached"
+	}
+	return "NOT ATTACHED"
 }
 
 func runCleanup(args []string) error {

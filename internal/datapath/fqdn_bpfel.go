@@ -83,6 +83,17 @@ type fqdnFlowVal struct {
 	Rule    uint32
 }
 
+type fqdnLiveKey struct {
+	_       structs.HostLayout
+	Ifindex uint32
+	Rule    uint32
+}
+
+type fqdnLiveVal struct {
+	_     structs.HostLayout
+	Ports [8]uint16
+}
+
 type fqdnNameKey struct {
 	_        structs.HostLayout
 	Ifindex  uint32
@@ -108,13 +119,13 @@ type fqdnQueryKey struct {
 	Port     uint16
 	Id       uint16
 	Question uint64
+	Resolver uint32
+	Pad      uint32
 }
 
 type fqdnQueryVal struct {
-	_        structs.HostLayout
-	Asked    uint64
-	Resolver uint32
-	Pad      uint32
+	_     structs.HostLayout
+	Asked uint64
 }
 
 // Names of all BPF objects in the ELF.
@@ -125,6 +136,7 @@ const (
 	fqdnMapFqdnCounters  = "fqdn_counters"
 	fqdnMapFqdnDenied    = "fqdn_denied"
 	fqdnMapFqdnFlows     = "fqdn_flows"
+	fqdnMapFqdnLive      = "fqdn_live"
 	fqdnMapFqdnNames     = "fqdn_names"
 	fqdnMapFqdnOwners    = "fqdn_owners"
 	fqdnMapFqdnQueries   = "fqdn_queries"
@@ -193,6 +205,7 @@ type fqdnMapSpecs struct {
 	FqdnCounters  *ebpf.MapSpec `ebpf:"fqdn_counters"`
 	FqdnDenied    *ebpf.MapSpec `ebpf:"fqdn_denied"`
 	FqdnFlows     *ebpf.MapSpec `ebpf:"fqdn_flows"`
+	FqdnLive      *ebpf.MapSpec `ebpf:"fqdn_live"`
 	FqdnNames     *ebpf.MapSpec `ebpf:"fqdn_names"`
 	FqdnOwners    *ebpf.MapSpec `ebpf:"fqdn_owners"`
 	FqdnQueries   *ebpf.MapSpec `ebpf:"fqdn_queries"`
@@ -235,6 +248,7 @@ type fqdnMaps struct {
 	FqdnCounters  *ebpf.Map `ebpf:"fqdn_counters"`
 	FqdnDenied    *ebpf.Map `ebpf:"fqdn_denied"`
 	FqdnFlows     *ebpf.Map `ebpf:"fqdn_flows"`
+	FqdnLive      *ebpf.Map `ebpf:"fqdn_live"`
 	FqdnNames     *ebpf.Map `ebpf:"fqdn_names"`
 	FqdnOwners    *ebpf.Map `ebpf:"fqdn_owners"`
 	FqdnQueries   *ebpf.Map `ebpf:"fqdn_queries"`
@@ -248,6 +262,7 @@ func (m *fqdnMaps) Close() error {
 		m.FqdnCounters,
 		m.FqdnDenied,
 		m.FqdnFlows,
+		m.FqdnLive,
 		m.FqdnNames,
 		m.FqdnOwners,
 		m.FqdnQueries,

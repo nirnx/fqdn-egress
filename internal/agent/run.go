@@ -84,6 +84,11 @@ type runner struct {
 	failing  map[string]bool      // pods whose last reconcile failed
 	swept    bool                 // the last sweep went through
 
+	// polMu is held while the agent's policies are changed from what the informer holds:
+	// one event's change, or all of them at once. A whole replacement that read the
+	// informer's store before an event and wrote after it would undo the event.
+	polMu sync.Mutex
+
 	// The watch on the policies: when it began to fail, when it last did, what it had
 	// read by then, and whether the policies were set aside for it.
 	failedSince time.Time
@@ -111,7 +116,7 @@ func trimPod(obj any) (any, error) {
 	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID,
-			ResourceVersion: pod.ResourceVersion, Labels: pod.Labels},
+			ResourceVersion: pod.ResourceVersion, Labels: pod.Labels, DeletionTimestamp: pod.DeletionTimestamp},
 		Spec:   corev1.PodSpec{NodeName: pod.Spec.NodeName, HostNetwork: pod.Spec.HostNetwork},
 		Status: corev1.PodStatus{Phase: pod.Status.Phase, PodIP: pod.Status.PodIP},
 	}, nil
@@ -226,23 +231,38 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 // does not outlive policies nobody can read by more than that. It returns false when the
 // agent is stopping.
 func (r *runner) waitForPolicies(synced func() bool) bool {
-	stop := r.ctx.Done()
+	var limit <-chan time.Time
 	if r.cfg.StaleAfter > 0 {
-		limit, cancel := context.WithTimeout(r.ctx, r.cfg.StaleAfter)
-		defer cancel()
-		stop = limit.Done()
+		t := time.NewTimer(r.cfg.StaleAfter)
+		defer t.Stop()
+		limit = t.C
 	}
-	if cache.WaitForCacheSync(stop, synced) {
+	look := time.NewTicker(100 * time.Millisecond)
+	defer look.Stop()
+wait:
+	for !synced() {
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-limit:
+			break wait
+		case <-look.C:
+			// The agent has not begun its rounds yet, and this may take for ever: what
+			// says for how long the policies have been unreadable is kept here meanwhile.
+			r.reportStale(time.Now())
+		}
+	}
+	if synced() {
+		r.checkPolicies()
 		return true
 	}
-	if r.ctx.Err() != nil {
-		return false
-	}
 	r.cfg.Log.Error("the FQDNEgressPolicy objects could not be read in time: no pod has rules until they can", "waited", r.cfg.StaleAfter.String())
+	r.polMu.Lock()
 	r.mu.Lock()
 	r.dropped = true
 	r.mu.Unlock()
 	r.a.ReplacePolicies(nil)
+	r.polMu.Unlock()
 	return true
 }
 
@@ -270,6 +290,10 @@ func (r *runner) policiesFailed(_ *cache.Reflector, err error) {
 // checkPolicies sets the policies aside when they could not be read for longer than
 // StaleAfter, and takes them up again when they can.
 func (r *runner) checkPolicies() {
+	// Decided and done with no event of the informer taken in between: an event that
+	// arrives meanwhile shows in what the informer last read, and waits its turn.
+	r.polMu.Lock()
+	defer r.polMu.Unlock()
 	now := time.Now()
 	r.mu.Lock()
 	failing := !r.failedSince.IsZero()
@@ -287,9 +311,6 @@ func (r *runner) checkPolicies() {
 	if drop {
 		r.dropped = true
 	}
-	if restore {
-		r.dropped = false
-	}
 	r.mu.Unlock()
 
 	if r.a.metrics != nil {
@@ -300,15 +321,47 @@ func (r *runner) checkPolicies() {
 		r.cfg.Log.Error("the FQDNEgressPolicy objects could not be read for too long: no pod has rules until they can", "for", stale.Round(time.Second).String())
 		r.a.ReplacePolicies(nil)
 	case restore:
-		var list []*unstructured.Unstructured
-		for _, obj := range r.policies.GetStore().List() {
-			if u, ok := obj.(*unstructured.Unstructured); ok {
-				list = append(list, u)
-			}
-		}
-		r.cfg.Log.Info("the FQDNEgressPolicy objects can be read again", "policies", len(list))
-		r.a.ReplacePolicies(list)
+		r.restore()
 	}
+}
+
+// reportStale says for how long the policies have been unreadable, as of now.
+func (r *runner) reportStale(now time.Time) {
+	r.mu.Lock()
+	stale := time.Duration(0)
+	if !r.failedSince.IsZero() {
+		stale = now.Sub(r.failedSince)
+	}
+	r.mu.Unlock()
+	if r.a.metrics != nil {
+		r.a.metrics.policyStale.Set(stale.Seconds())
+	}
+}
+
+// restore takes up the policies again after they were set aside: all the informer holds.
+// It reports whether they had been set aside. The caller holds polMu, so no event of the
+// informer is taken in between the reading of its store and the replacement: an event from
+// before is in the store already, and one from after is taken in after.
+func (r *runner) restore() bool {
+	r.mu.Lock()
+	was := r.dropped
+	r.dropped = false
+	if was {
+		r.failedSince, r.failedLast = time.Time{}, time.Time{}
+	}
+	r.mu.Unlock()
+	if !was {
+		return false
+	}
+	var list []*unstructured.Unstructured
+	for _, obj := range r.policies.GetStore().List() {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			list = append(list, u)
+		}
+	}
+	r.cfg.Log.Info("the FQDNEgressPolicy objects can be read again", "policies", len(list))
+	r.a.ReplacePolicies(list)
+	return true
 }
 
 func (r *runner) podChanged(obj any) {
@@ -336,13 +389,20 @@ func (r *runner) policyChanged(obj any, deleted bool) {
 	if !ok {
 		return
 	}
-	if deleted {
-		r.a.DeletePolicy(u.GetNamespace(), u.GetName())
-	} else {
-		r.a.SetPolicy(u)
+	r.polMu.Lock()
+	// An event says the policies can be read: if they were set aside, all of them come back
+	// with it, not this one alone.
+	all := r.restore()
+	if !all {
+		if deleted {
+			r.a.DeletePolicy(u.GetNamespace(), u.GetName())
+		} else {
+			r.a.SetPolicy(u)
+		}
 	}
+	r.polMu.Unlock()
 	keys, err := r.pods.GetIndexer().IndexKeys(cache.NamespaceIndex, u.GetNamespace())
-	if err != nil {
+	if err != nil || all {
 		r.enqueueAll()
 		return
 	}
@@ -476,6 +536,8 @@ func (r *runner) sweep() {
 	r.mu.Unlock()
 	// Ready from the first time nothing is failing: a rollout does not move on to the
 	// next node while this one has a pod whose rules or programs could not be put right.
+	// An agent that looks for the wrong interface names fails for every pod that has an
+	// address, so it does not get past the first node either.
 	if clean && r.ready.CompareAndSwap(false, true) {
 		r.cfg.Log.Info("ready", "node", r.cfg.NodeName)
 	}
@@ -544,26 +606,86 @@ func Serve(ctx context.Context, addr string, a *Agent, m *Metrics, r *Runner, re
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(st)
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// Closing a server does not wait for the requests it is answering, and they read the
+	// maps: the door counts them, so that Serve can.
+	var open door
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !open.enter() {
+			http.Error(w, "stopping", http.StatusServiceUnavailable)
+			return
+		}
+		defer open.leave()
+		mux.ServeHTTP(w, req)
+	})}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	served := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		<-ctx.Done()
-		shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if srv.Shutdown(shut) != nil {
+		select {
+		case <-ctx.Done():
+			shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if srv.Shutdown(shut) != nil {
+				_ = srv.Close()
+			}
+		case <-served:
+			// It stopped by itself: whatever it was still answering is cut off.
 			_ = srv.Close()
 		}
 	}()
 	log.Info("listening", "address", ln.Addr().String())
 	err = srv.Serve(ln)
+	close(served)
+	<-stopped
+	// A request that outlived the shutdown has lost its connection by now and ends at its
+	// next write, or when it has read what it was reading.
+	open.shut()
 	if errors.Is(err, http.ErrServerClosed) {
-		<-stopped
 		return nil
 	}
 	return err
+}
+
+// door counts the requests being answered, and once shut lets no more in.
+type door struct {
+	mu     sync.Mutex
+	inside int
+	closed bool
+	empty  chan struct{}
+}
+
+func (d *door) enter() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return false
+	}
+	d.inside++
+	return true
+}
+
+func (d *door) leave() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inside--
+	if d.closed && d.inside == 0 {
+		close(d.empty)
+	}
+}
+
+// shut lets no more requests in and returns when none is left inside.
+func (d *door) shut() {
+	d.mu.Lock()
+	d.closed = true
+	d.empty = make(chan struct{})
+	if d.inside == 0 {
+		close(d.empty)
+	}
+	empty := d.empty
+	d.mu.Unlock()
+	<-empty
 }

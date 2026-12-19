@@ -81,15 +81,20 @@ connections, and go on learning; only pods that start in that time wait for it.
 - A name or port that leaves a pod's rules takes along the addresses learned for it and
   cuts the connections opened through it, within about a second. Connections through the
   pod's other names go on. Should the agent fail or stop in the middle of that, its next
-  sweep (every `resync`, 30 seconds) removes every address and connection that the rules
-  of then do not account for.
+  sweep (every `resync`, 30 seconds) cuts every connection that the rules of then do not
+  account for. A name that comes back later starts with nothing: it learns from the pod's
+  next lookup.
 - An address that several of the pod's names resolve to stays for as long as one of them
-  vouches for it. A connection goes by one name: when that name leaves the rules the
-  connection is cut even if another name shares the address, and the client's next
-  connection goes through.
+  vouches for it. Four names can vouch for one address and port at a time; a fifth takes
+  the place of the one whose time runs out first, and that one vouches again at its next
+  lookup. A connection goes by one name: when that name leaves the rules the connection is
+  cut even if another name shares the address, and the client's next connection goes
+  through.
 
 Pods on the host's network have no interface of their own and cannot be covered; the agent
-puts a warning event on such a pod if a policy selects it.
+puts a warning event on such a pod if a policy selects it. It does the same for a pod that
+has an address and no interface the agent can find (`NoInterface`): nothing is in force
+for that pod either.
 
 ## What it does and does not guarantee
 
@@ -177,7 +182,7 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 |---|---|---|
 | `resolvers` | the cluster's DNS | Addresses whose answers are believed |
 | `deniedCIDRs` | every non-public range | Ranges no answer can open |
-| `allowedCIDRs` | none | Exceptions inside them, such as VPC endpoint subnets |
+| `allowedCIDRs` | none | Exceptions inside them, such as VPC endpoint subnets. At most 128 ranges and exceptions together |
 | `vethPrefix` | `eni` | The VPC CNI's interface prefix (`AWS_VPC_K8S_CNI_VETHPREFIX`) |
 | `hold.min` | `2m` | How long an address stays after its last answer, at least |
 | `flows.idle` | `15m` | How long a silent connection is remembered |
@@ -200,17 +205,24 @@ answered for the node itself and nobody else.
 `/metrics` has the programs' own counters (`fqdn_egress_datapath_events_total`:
 connections passed, DNS answers seen, matched, unparsed, truncated, records of other
 names ignored, forged packets dropped), the maps' fill against their capacity, the number
-of pods covered, reconcile results, how long the policies have been unreadable, and the
-time from a pod's interface appearing to the programs being on it.
+of pods covered and of pods that should be and are not, reconcile results, how long the
+policies have been unreadable, and the time from a pod's interface appearing to the
+programs being on it.
 
 An agent's pod is ready once it has gone over every pod of its node and swept the maps
 with nothing failing, so a rollout stops at a node where rules or programs cannot be put
-in place.
+in place. An agent that was given the wrong `vethPrefix` fails for every selected pod that
+has an address, and says which interface the pod's address is routed over. What an earlier
+agent left on the interface of a pod that cannot be reconciled stays as it was, programs
+and rules, until the pod can be reconciled or is gone: a failing agent takes nothing away
+from a pod that has a right to it, and changes to that pod's rules wait too.
 
 Worth an alert: `fqdn_egress_policies{state="invalid"} > 0` (a policy that cannot be read
 is not in force; the policy also gets a warning event), `fqdn_egress_policies_stale_seconds
 > 0` for more than a few minutes (the agent cannot read the policies and goes by the last
-it saw), `fqdn_egress_reconciles_total{result="error"}` rising, the address or flow map
+it saw), `fqdn_egress_pods_uncovered > 0` for more than a few minutes (a policy selects a
+pod that does not carry the programs: its interface cannot be found, or the programs could
+not be put on it; `status` names it), `fqdn_egress_reconciles_total{result="error"}` rising, the address or flow map
 near its capacity (a full map evicts its least recently used entry, which ends a
 connection), and a rising `dns_answers_truncated` or `dns_answers_unparsed` (lookups the
 programs could not learn from).
@@ -240,11 +252,11 @@ with cold caches and the statistics' own cost in it.
 |---|---|---|
 | Data packet of an open connection | 80 ns | 200 ns in bulk traffic, 400 ns in sparse |
 | Packet fqdn-egress leaves to the policy engine | 70 to 90 ns | 160 to 210 ns in bulk, 400 ns in sparse |
-| Packets of short connections (one request each) | 610 ns for the first | 660 ns on average from the pod, 370 ns to it |
-| DNS query | 440 ns | 2.1 µs |
+| Packets of short connections (one request each) | 620 ns for the first | 660 ns on average from the pod, 370 ns to it |
+| DNS query | 430 ns | 2.1 µs |
 | DNS answer: no such name, or a name without a rule | 0.9 µs | 1.9 to 2.5 µs |
-| DNS answer: a name of the policy, 8 addresses | 3.6 µs | 7.3 µs |
-| DNS answer: 32 addresses | 11.4 µs | |
+| DNS answer: a name of the policy, 8 addresses | 3.7 µs | 7.3 µs |
+| DNS answer: 32 addresses | 11.7 µs | |
 
 For comparison, the policy agent's own programs on the same interface took 300 to 360 ns a
 packet in bulk traffic and 540 to 640 ns in sparse traffic.
@@ -267,7 +279,7 @@ through fqdn-egress costs no more than reaching an address through a NetworkPoli
 pod that has rules pays one to four percent on its other traffic at rates only a benchmark
 on one node gets to.
 
-**On a node** the maps take 18 MiB of kernel memory at their default sizes, whatever is in
+**On a node** the maps take 20 MiB of kernel memory at their default sizes, whatever is in
 them, and the agent 35 MB. The agent is not in the path of packets: over a quarter of an
 hour of these tests (65,000 connections) it used 0.8 s of CPU.
 

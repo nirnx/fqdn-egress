@@ -69,6 +69,13 @@ func (p *plane) Claim(ifindex uint32, owner [16]byte) (bool, error) {
 	return purged, nil
 }
 
+func (p *plane) Owner(ifindex uint32) ([16]byte, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	id, ok := p.owners[ifindex]
+	return id, ok, nil
+}
+
 func (p *plane) Detach(ifindex int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -114,12 +121,23 @@ func (p *plane) Attached() (map[int]bool, error) {
 
 func (p *plane) Collect(live func(uint32) bool) (datapath.Usage, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.live = live
+	var have []uint32
 	for i := range p.names {
+		have = append(have, i)
+	}
+	p.mu.Unlock()
+	// live asks the plane whose an interface is, as it asks the real one.
+	var dead []uint32
+	for _, i := range have {
 		if !live(i) {
-			delete(p.names, i)
+			dead = append(dead, i)
 		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, i := range dead {
+		delete(p.names, i)
 	}
 	return datapath.Usage{Names: len(p.names)}, nil
 }
@@ -502,6 +520,131 @@ func TestNothingIsLeftWhenAttachingFails(t *testing.T) {
 	f.want(11, false, 0)
 	if len(f.plane.purged) != 1 {
 		t.Errorf("purged %v, want the interface whose rules were written", f.plane.purged)
+	}
+}
+
+// A pod that has an address has an interface: one the agent cannot find is a pod without
+// its rules, which is counted and told, and is not a pod that carries the programs.
+func TestAPodWithAnAddressAndNoInterface(t *testing.T) {
+	f := setup(t)
+	f.a.lostAfter = 0
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	if !f.reconcile(web) || f.a.Uncovered() != 0 {
+		t.Fatalf("a pod with no address yet: uncovered %d, want it waiting and not counted", f.a.Uncovered())
+	}
+	web.Status.PodIP = "10.1.2.3"
+	if !f.reconcile(web) || f.a.Uncovered() != 1 {
+		t.Fatalf("a pod with an address and no interface: uncovered %d, want 1", f.a.Uncovered())
+	}
+	select {
+	case e := <-f.events.Events:
+		if !strings.Contains(e, "NoInterface") {
+			t.Errorf("told %q, want NoInterface", e)
+		}
+	default:
+		t.Error("the pod was not told")
+	}
+	st, err := f.a.Status()
+	if err != nil || len(st.Pods) != 0 || len(st.WithoutInterface) != 1 || st.WithoutInterface[0].Pod != "shop/web-1" {
+		t.Errorf("status: %+v %v", st, err)
+	}
+	// A pod on its way out has lost its interface before it is gone.
+	gone := web.DeepCopy()
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	if !f.reconcile(gone) || f.a.Uncovered() != 0 {
+		t.Errorf("a pod being deleted: uncovered %d, want 0", f.a.Uncovered())
+	}
+	f.reconcile(web)
+	f.wires.plug("shop/web-1", 11)
+	if f.reconcile(web) || f.a.Uncovered() != 0 {
+		t.Errorf("with its interface there: uncovered %d, want 0", f.a.Uncovered())
+	}
+	f.want(11, true, 2)
+}
+
+// An agent that starts and cannot find a pod's interface, or cannot put it right, leaves
+// what an earlier agent put there: the pod has every right to it. What an earlier agent
+// left for a pod no policy selects any more goes as before.
+func TestSweepSparesAPodItCouldNotReconcile(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	other := pod("shop", "other-1", "u2", map[string]string{"app": "other"})
+	// What the earlier agent left: programs and rules on both pods' interfaces.
+	for ifindex, p := range map[int]*corev1.Pod{11: web, 12: other} {
+		f.plane.attached[ifindex] = true
+		f.plane.owners[uint32(ifindex)] = ownerOf(p.UID)
+		f.plane.names[uint32(ifindex)] = policy.Rules{}
+	}
+	rules, _ := f.a.rulesFor(web)
+	f.plane.names[11], f.plane.names[12] = rules, rules
+
+	f.wires.broken = errors.New("the host's interfaces cannot be listed")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error though the interface could not be looked for")
+	}
+	f.reconcile(other) // no policy selects it: nothing to look for
+	known := map[string]bool{"shop/web-1": true, "shop/other-1": true}
+	if err := f.a.Sweep(known); err != nil {
+		t.Fatal(err)
+	}
+	f.want(11, true, 2)
+	f.want(12, false, 0)
+
+	// The interface can be found again: the pod is taken up where the earlier agent left it.
+	f.wires.broken = nil
+	f.wires.plug("shop/web-1", 11)
+	f.reconcile(web)
+	if err := f.a.Sweep(known); err != nil {
+		t.Fatal(err)
+	}
+	f.want(11, true, 2)
+	if len(f.plane.purged) != 0 {
+		t.Errorf("purged %v, want what the pod had kept", f.plane.purged)
+	}
+
+	// A pod that could not be reconciled and is gone has nothing to be spared for.
+	f.wires.broken = errors.New("again")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error")
+	}
+	f.wires.broken = nil
+	if _, err := f.a.Reconcile("shop/web-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.Sweep(map[string]bool{"shop/other-1": true}); err != nil {
+		t.Fatal(err)
+	}
+	f.want(11, false, 0)
+}
+
+// A pod the programs could not be put on is on record, so that it is cleaned up after, and
+// is not shown as one that carries them.
+func TestAFailedAttachmentIsNotCoverage(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	f.wires.plug("shop/web-1", 11)
+	f.plane.noAttach = errors.New("the verifier said no")
+	if _, err := f.a.Reconcile("shop/web-1", web); err == nil {
+		t.Fatal("no error though the programs could not be attached")
+	}
+	if f.a.Uncovered() != 1 {
+		t.Errorf("uncovered %d, want 1", f.a.Uncovered())
+	}
+	st, err := f.a.Status()
+	if err != nil || len(st.Pods) != 1 || st.Pods[0].Attached {
+		t.Errorf("status: %+v %v, want the pod shown without programs", st.Pods, err)
+	}
+	f.plane.mu.Lock()
+	f.plane.noAttach = nil
+	f.plane.mu.Unlock()
+	f.reconcile(web)
+	st, err = f.a.Status()
+	if err != nil || len(st.Pods) != 1 || !st.Pods[0].Attached || f.a.Uncovered() != 0 {
+		t.Errorf("status after it could: %+v %v, uncovered %d", st.Pods, err, f.a.Uncovered())
 	}
 }
 

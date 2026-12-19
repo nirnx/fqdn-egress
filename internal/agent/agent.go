@@ -27,6 +27,7 @@ type Dataplane interface {
 	Attach(ifindex int) error
 	Detach(ifindex int) error
 	Claim(ifindex uint32, owner [16]byte) (purged bool, err error)
+	Owner(ifindex uint32) (owner [16]byte, known bool, err error)
 	SetNames(ifindex uint32, rules policy.Rules) (revoked int, err error)
 	Purge(ifindex uint32) error
 	Attached() (map[int]bool, error)
@@ -73,8 +74,14 @@ type Agent struct {
 	state    map[string]*podState                 // by namespace/name
 	owners   map[int]string                       // interface index → the pod in state that has it
 	told     map[string]string                    // the last warning each pod got, by namespace/name
+	lost     map[string]time.Time                 // pods with rules and an address whose interface cannot be found, and since when
+	unsure   map[string][16]byte                  // pods whose last reconcile failed, with what the maps know them by
 	usage    datapath.Usage
 	swept    time.Time
+
+	// lostAfter is how long a pod that has an address may go without an interface before
+	// it is told about it. A sandbox that is being made again is in that state for a moment.
+	lostAfter time.Duration
 }
 
 func New(log *slog.Logger, dp Dataplane, links Links, events record.EventRecorder, metrics *Metrics) *Agent {
@@ -88,6 +95,10 @@ func New(log *slog.Logger, dp Dataplane, links Links, events record.EventRecorde
 		state:    map[string]*podState{},
 		owners:   map[int]string{},
 		told:     map[string]string{},
+		lost:     map[string]time.Time{},
+		unsure:   map[string][16]byte{},
+
+		lostAfter: 30 * time.Second,
 	}
 }
 
@@ -194,7 +205,20 @@ func ownerOf(uid types.UID) (id [16]byte) {
 func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	defer func() { a.count(waiting, err) }()
+	lost := false
+	defer func() {
+		if !lost {
+			delete(a.lost, key)
+		}
+		// A pod this could not be done for may have programs and rules from an earlier
+		// run on an interface the agent has not found: the sweep leaves those alone.
+		if err != nil && pod != nil {
+			a.unsure[key] = ownerOf(pod.UID)
+		} else {
+			delete(a.unsure, key)
+		}
+		a.count(waiting, err)
+	}()
 
 	st := a.state[key]
 	// Another pod under the same name (a StatefulSet's next one) is another interface.
@@ -243,6 +267,21 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 			// The sandbox is gone; a restarted one gets a new interface.
 			if err := a.release(key, st); err != nil {
 				return false, err
+			}
+		}
+		// A pod gets its address with its interface, so one that has an address and no
+		// interface the agent can find is not on its way: its sandbox is being made
+		// again, or the agent looks for a name the CNI does not give. It counts as a
+		// pod without its rules until that changes, and is told when it lasts.
+		if podIP(pod).IsValid() && pod.DeletionTimestamp == nil {
+			lost = true
+			since, was := a.lost[key]
+			if !was {
+				since = time.Now()
+				a.lost[key] = since
+			}
+			if time.Since(since) >= a.lostAfter {
+				a.tell(key, pod, "NoInterface", "an FQDNEgressPolicy selects this pod, but the host has no interface for it that the agent can find: nothing is in force for it. The agent looks for the name the AWS VPC CNI gives (its -veth-prefix) and for the route to the pod's address")
 			}
 		}
 		return true, nil
@@ -343,10 +382,27 @@ func (a *Agent) tell(key string, pod *corev1.Pod, reason, message string) {
 	}
 }
 
+// covered counts the pods that carry the programs, and the pods that should and do not:
+// those whose interface cannot be found though they have an address, and those the programs
+// or the rules could not be put on.
+func (a *Agent) covered() (with, without int) {
+	for _, st := range a.state {
+		if st.attached {
+			with++
+		} else {
+			without++
+		}
+	}
+	return with, without + len(a.lost)
+}
+
 func (a *Agent) count(waiting bool, err error) {
 	if a.metrics == nil {
 		return
 	}
+	with, without := a.covered()
+	a.metrics.pods.Set(float64(with))
+	a.metrics.uncovered.Set(float64(without))
 	switch {
 	case err != nil:
 		a.metrics.reconciles.WithLabelValues("error").Inc()
@@ -361,6 +417,11 @@ func (a *Agent) count(waiting bool, err error) {
 // agent was away, interfaces that still carry the programs of an earlier run, entries that
 // have expired, and entries the rules of now do not account for. known holds the pods of
 // the node, by namespace/name.
+//
+// What an earlier run left for a pod whose reconcile is failing is not cleaned up: the
+// agent does not know that pod's interface, or could not put it right, and taking its
+// programs away for that would cut a pod off that has every right to them. It stays as it
+// was until the pod can be reconciled or is gone.
 func (a *Agent) Sweep(known map[string]bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -377,12 +438,48 @@ func (a *Agent) Sweep(known map[string]bool) error {
 			delete(a.told, key)
 		}
 	}
+	for key := range a.lost {
+		if !known[key] {
+			delete(a.lost, key)
+		}
+	}
+	spared := map[[16]byte]string{}
+	for key, id := range a.unsure {
+		if !known[key] {
+			delete(a.unsure, key)
+			continue
+		}
+		spared[id] = key
+	}
+	// kept reports an interface that is some pod's of now: one on record, or one whose
+	// entries are those of a pod that could not be reconciled.
+	var failed error
+	asked := map[int]bool{} // the maps are asked once for an interface, not once for each of its entries
+	kept := func(ifindex int) bool {
+		if _, claimed := a.owners[ifindex]; claimed {
+			return true
+		}
+		if len(spared) == 0 {
+			return false
+		}
+		if is, ok := asked[ifindex]; ok {
+			return is
+		}
+		id, ok, err := a.dp.Owner(uint32(ifindex))
+		if err != nil {
+			failed = err
+			return true
+		}
+		_, is := spared[id]
+		asked[ifindex] = ok && is
+		return ok && is
+	}
 	attached, err := a.dp.Attached()
 	if err != nil {
 		return fmt.Errorf("listing the interfaces: %w", err)
 	}
 	for ifindex := range attached {
-		if _, claimed := a.owners[ifindex]; claimed {
+		if kept(ifindex) {
 			continue
 		}
 		a.log.Info("an interface no pod claims carried the programs", "ifindex", ifindex)
@@ -390,12 +487,12 @@ func (a *Agent) Sweep(known map[string]bool) error {
 			return err
 		}
 	}
-	usage, err := a.dp.Collect(func(ifindex uint32) bool {
-		_, claimed := a.owners[int(ifindex)]
-		return claimed
-	})
+	usage, err := a.dp.Collect(func(ifindex uint32) bool { return kept(int(ifindex)) })
 	if err != nil {
 		return fmt.Errorf("collecting: %w", err)
+	}
+	if failed != nil {
+		return fmt.Errorf("reading whose an interface is: %w", failed)
 	}
 	if err := a.dp.PruneGenerations(); err != nil {
 		return fmt.Errorf("forgetting old programs: %w", err)
@@ -403,12 +500,22 @@ func (a *Agent) Sweep(known map[string]bool) error {
 	a.usage = usage
 	a.swept = time.Now()
 	if a.metrics != nil {
-		a.metrics.pods.Set(float64(len(a.state)))
+		with, without := a.covered()
+		a.metrics.pods.Set(float64(with))
+		a.metrics.uncovered.Set(float64(without))
 		a.metrics.entries.WithLabelValues("names").Set(float64(usage.Names))
 		a.metrics.entries.WithLabelValues("addresses").Set(float64(usage.Addresses))
 		a.metrics.entries.WithLabelValues("flows").Set(float64(usage.Flows))
 	}
 	return nil
+}
+
+// Uncovered is how many pods of the node a policy selects that do not carry the programs.
+func (a *Agent) Uncovered() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, without := a.covered()
+	return without
 }
 
 // Swept is when the last sweep finished.
@@ -427,10 +534,13 @@ func (a *Agent) Counters() (map[string]uint64, error) {
 
 // PodStatus is one pod as `fqdn-egress status` shows it.
 type PodStatus struct {
-	Pod       string              `json:"pod"`
-	Interface string              `json:"interface"`
-	Ifindex   int                 `json:"ifindex"`
-	Since     time.Time           `json:"since"`
+	Pod       string    `json:"pod"`
+	Interface string    `json:"interface"`
+	Ifindex   int       `json:"ifindex"`
+	Since     time.Time `json:"since"`
+	// Attached is false for a pod whose rules or programs could not be put on its
+	// interface: nothing is in force for it.
+	Attached  bool                `json:"attached"`
 	Rules     map[string][]uint16 `json:"rules"`
 	Addresses []AddressStatus     `json:"addresses"`
 	Flows     int                 `json:"flows"`
@@ -444,11 +554,19 @@ type AddressStatus struct {
 	ExpiresIn int `json:"expiresIn"`
 }
 
+// LostPod is a pod a policy selects that has an address and no interface the agent can find.
+type LostPod struct {
+	Pod   string    `json:"pod"`
+	Since time.Time `json:"since"`
+}
+
 // Status is the whole node.
 type Status struct {
-	Pods     []PodStatus       `json:"pods"`
-	Counters map[string]uint64 `json:"counters"`
-	Usage    datapath.Usage    `json:"usage"`
+	Pods []PodStatus `json:"pods"`
+	// WithoutInterface are pods nothing is in force for, for want of an interface.
+	WithoutInterface []LostPod         `json:"withoutInterface,omitempty"`
+	Counters         map[string]uint64 `json:"counters"`
+	Usage            datapath.Usage    `json:"usage"`
 }
 
 func (a *Agent) Status() (Status, error) {
@@ -466,7 +584,7 @@ func (a *Agent) Status() (Status, error) {
 	}
 	for key, st := range a.state {
 		ifindex := uint32(st.link.Index)
-		ps := PodStatus{Pod: key, Interface: st.link.Name, Ifindex: st.link.Index, Since: st.since,
+		ps := PodStatus{Pod: key, Interface: st.link.Name, Ifindex: st.link.Index, Since: st.since, Attached: st.attached,
 			Rules: a.dp.Rules(ifindex), Flows: snap.Flows[ifindex], Problems: st.problems}
 		for _, ad := range snap.Addresses[ifindex] {
 			ps.Addresses = append(ps.Addresses, AddressStatus{Address: ad.Addr.String(), Port: ad.Port, ExpiresIn: int(ad.Expires.Seconds())})
@@ -480,5 +598,9 @@ func (a *Agent) Status() (Status, error) {
 		out.Pods = append(out.Pods, ps)
 	}
 	sort.Slice(out.Pods, func(i, j int) bool { return out.Pods[i].Pod < out.Pods[j].Pod })
+	for key, since := range a.lost {
+		out.WithoutInterface = append(out.WithoutInterface, LostPod{Pod: key, Since: since})
+	}
+	sort.Slice(out.WithoutInterface, func(i, j int) bool { return out.WithoutInterface[i].Pod < out.WithoutInterface[j].Pod })
 	return out, nil
 }

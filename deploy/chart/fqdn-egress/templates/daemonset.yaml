@@ -53,7 +53,10 @@ spec:
             - -log-level={{ .Values.logLevel }}
             - -resync={{ .Values.resync }}
             - -veth-prefix={{ .Values.vethPrefix }}
-            - -stale-policies-after={{ .Values.stalePoliciesAfter }}
+            {{- /* A value that came with a later version of the chart has its default here
+                   too: `helm upgrade --reuse-values` knows only the values of the release it
+                   upgrades, and an empty flag would stop the agent on every node. */}}
+            - -stale-policies-after={{ .Values.stalePoliciesAfter | default "0s" }}
             - -flow-idle={{ .Values.flows.idle }}
             - -flow-linger={{ .Values.flows.linger }}
             - -min-hold={{ .Values.hold.min }}

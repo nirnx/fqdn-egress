@@ -61,6 +61,9 @@ var CounterNames = []string{
 	"dns_records_unrelated",
 }
 
+// MaxRanges is how many denied ranges and exceptions there can be, together.
+const MaxRanges = 128
+
 // Usage is what the maps hold after a collection.
 type Usage struct {
 	Names, Addresses, Flows int
