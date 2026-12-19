@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-// The default is what no service lives in. Private networks are not part of it.
+// The default is the four ranges no VPC can use. Every other network is open, private,
+// reserved or set aside for documentation alike: a VPC may be in any of them.
 func TestDefaultDenied(t *testing.T) {
 	ranges, err := ParsePrefixes(DefaultDenied)
 	if err != nil {
@@ -22,12 +23,20 @@ func TestDefaultDenied(t *testing.T) {
 		return false
 	}
 	for _, a := range []string{
-		"0.1.2.3", "127.0.0.1", "169.254.0.1", "169.254.169.254", "169.254.170.23", "169.254.20.10", "169.254.255.255",
-		"192.0.0.8", "192.0.2.1", "192.88.99.1", "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.1",
-		"224.0.0.1", "239.255.255.255", "240.0.0.1", "255.255.255.255",
+		"0.1.2.3", "127.0.0.1", "127.255.255.255", "169.254.0.1", "169.254.169.254", "169.254.170.23", "169.254.20.10",
+		"169.254.255.255", "224.0.0.1", "239.255.255.255",
 	} {
 		if !denied(a) {
-			t.Errorf("%s is where no service lives and not denied", a)
+			t.Errorf("%s is where no VPC can be and not denied", a)
+		}
+	}
+	// Ranges nobody routes on the internet, which a private network may use all the same.
+	for _, a := range []string{
+		"192.0.0.8", "192.0.2.1", "192.88.99.1", "198.18.0.1", "198.19.0.1", "198.19.255.255", "198.51.100.1",
+		"203.0.113.1", "240.0.0.1", "255.255.255.254",
+	} {
+		if denied(a) {
+			t.Errorf("%s may be an address in a private network and is denied by default", a)
 		}
 	}
 	// Private networks: a VPC endpoint, a Service, a pod, a host in a peered network.
@@ -83,25 +92,25 @@ func TestDeniedRanges(t *testing.T) {
 	if has(denied, "10.0.0.0/8") || has(denied, "100.64.0.0/10") || has(denied, "172.16.0.0/12") || has(denied, "192.168.0.0/16") {
 		t.Errorf("nothing said, and a private range is denied: %v", denied)
 	}
-	denied, excepted, _ = DeniedRanges(p("198.51.100.0/24", "8.8.8.0/24"), p("169.254.20.0/24"))
-	if len(denied) != len(defaults)+1 || !has(denied, "8.8.8.0/24") || !has(denied, "198.51.100.0/24") || !has(denied, "169.254.0.0/16") {
+	denied, excepted, _ = DeniedRanges(p("224.0.0.0/4", "8.8.8.0/24"), p("169.254.20.0/24"))
+	if len(denied) != len(defaults)+1 || !has(denied, "8.8.8.0/24") || !has(denied, "224.0.0.0/4") || !has(denied, "169.254.0.0/16") {
 		t.Errorf("one more range, and one that is a default already: %v", denied)
 	}
 	if len(excepted) != 1 || !has(excepted, "169.254.20.0/24") {
 		t.Errorf("an exception inside a range: %v", excepted)
 	}
-	denied, excepted, _ = DeniedRanges(nil, p("198.18.0.0/15", "169.254.20.0/24"))
-	if has(denied, "198.18.0.0/15") || len(denied) != len(defaults)-1 || len(excepted) != 2 || !has(excepted, "198.18.0.0/15") {
+	denied, excepted, _ = DeniedRanges(nil, p("224.0.0.0/4", "169.254.20.0/24"))
+	if has(denied, "224.0.0.0/4") || len(denied) != len(defaults)-1 || len(excepted) != 2 || !has(excepted, "224.0.0.0/4") {
 		t.Errorf("an exception that is a whole default range: %v %v", denied, excepted)
 	}
 	// Under a wider range that is denied, the default goes and the exception has to stay.
-	denied, excepted, _ = DeniedRanges(p("0.0.0.0/0"), p("198.18.0.0/15"))
-	if has(denied, "198.18.0.0/15") || !has(denied, "0.0.0.0/0") || !has(excepted, "198.18.0.0/15") {
+	denied, excepted, _ = DeniedRanges(p("0.0.0.0/0"), p("224.0.0.0/4"))
+	if has(denied, "224.0.0.0/4") || !has(denied, "0.0.0.0/0") || !has(excepted, "224.0.0.0/4") {
 		t.Errorf("an exception that is a default range under a wider denied one: %v %v", denied, excepted)
 	}
 	// Said both ways it is left for the datapath to refuse.
-	denied, excepted, _ = DeniedRanges(p("198.18.0.0/15"), p("198.18.0.0/15"))
-	if !has(denied, "198.18.0.0/15") || !has(excepted, "198.18.0.0/15") {
+	denied, excepted, _ = DeniedRanges(p("224.0.0.0/4"), p("224.0.0.0/4"))
+	if !has(denied, "224.0.0.0/4") || !has(excepted, "224.0.0.0/4") {
 		t.Errorf("a range both denied and excepted: %v %v", denied, excepted)
 	}
 	// Names that lead to the internet only: the private ranges listed, and the endpoints'

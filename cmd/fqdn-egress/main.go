@@ -116,7 +116,7 @@ func runAgent(args []string) error {
 		allowed    list
 	)
 	fs.Var(&resolvers, "resolver", "an address whose DNS answers are believed; may be repeated (default: the name servers of -resolv-conf)")
-	fs.Var(&denied, "denied-cidr", "one more range no DNS answer can open, besides link-local and the other ranges no service lives in; the private ranges are open unless listed here; may be repeated")
+	fs.Var(&denied, "denied-cidr", "one more range no DNS answer can open, besides link-local, loopback, this host and multicast; the private ranges are open unless listed here; may be repeated")
 	fs.Var(&allowed, "allowed-cidr", "an exception inside a denied range, or a whole default range; may be repeated")
 	fs.StringVar(&opts.PinPath, "bpffs", opts.PinPath, "a directory on the host's BPF file system, where the maps are kept across restarts")
 	fs.DurationVar(&opts.FlowIdle, "flow-idle", opts.FlowIdle, "a connection that has been silent this long is forgotten")

@@ -10,25 +10,26 @@ import (
 )
 
 // DefaultDenied are the ranges no DNS answer opens unless an exception says otherwise: the
-// ones no service a name stands for lives in. Link-local is the one that matters: instance
-// metadata and the node's credential and DNS agents are there, and a name that resolved to
-// them would hand a pod what no NetworkPolicy lets it reach.
+// four that AWS lets no VPC use, so no network a pod talks to is in them.
 //
-// The private ranges are not here. A name that resolves into the cluster, the VPC or a
-// network peered with it (a VPC endpoint, a Service, an internal host) is learned like any
-// other; Private is the list for whoever wants names to lead to the internet only.
+// Link-local is the one that matters. The services there run on the node itself (instance
+// metadata with the node role's credentials, the node's own agents): no ingress
+// NetworkPolicy and no security group stands in front of them, so the pod's egress rules
+// are all there is, and a connection passed here goes around those. Any public name can be
+// made to resolve there.
+//
+// The other three cost nothing and change nothing: a packet to loopback or to this host
+// never leaves the pod, and nothing listens for TCP on a multicast address.
+//
+// Every other range is a network a service may live in, private or not: a VPC may use any
+// of them. A name that resolves into the cluster, the VPC or a network peered with it (a
+// VPC endpoint, a Service, an internal host) is learned like any other; Private is the
+// list for whoever wants names to lead to the internet only.
 var DefaultDenied = []string{
-	"0.0.0.0/8",       // this network
-	"127.0.0.0/8",     // loopback
-	"169.254.0.0/16",  // link-local: instance metadata, node-local services
-	"192.0.0.0/24",    // protocol assignments
-	"192.0.2.0/24",    // documentation
-	"192.88.99.0/24",  // what was the 6to4 relay anycast
-	"198.18.0.0/15",   // benchmarking
-	"198.51.100.0/24", // documentation
-	"203.0.113.0/24",  // documentation
-	"224.0.0.0/4",     // multicast
-	"240.0.0.0/4",     // reserved, broadcast
+	"0.0.0.0/8",      // this host
+	"127.0.0.0/8",    // loopback
+	"169.254.0.0/16", // link-local: instance metadata, node-local services
+	"224.0.0.0/4",    // multicast
 }
 
 // Private are the ranges of private networks: RFC 1918 and the shared address space, which

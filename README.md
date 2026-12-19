@@ -130,10 +130,15 @@ name**. It does not look at TLS or HTTP.
   not a pod. Whoever runs the DNS of an allowed name decides where it leads, inside
   included. For names that lead to the internet only, list the four ranges in
   `deniedCIDRs`, with the exceptions (the subnets of VPC endpoints, say) in `allowedCIDRs`.
-- Addresses in link-local, loopback, multicast, reserved and documentation ranges are
-  never learned: instance metadata and the node's credential and DNS agents are there.
-  Exceptions can be listed (`allowedCIDRs`) and more ranges added (`deniedCIDRs`); adding
-  a range takes none of the built-in ones away.
+- Link-local addresses (`169.254.0.0/16`) are never learned. What answers there runs on
+  the node itself, instance metadata with the node role's credentials above all: no
+  ingress NetworkPolicy and no security group stands in front of it, so the pod's egress
+  rules are all there is, and any public name can be made to resolve there. Three more
+  ranges are built in and change nothing in practice (`0.0.0.0/8` and `127.0.0.0/8` never
+  leave the pod, `224.0.0.0/4` is multicast); together they are the four ranges AWS lets no
+  VPC use. Every other range is learned, whatever it is set aside for elsewhere, because a
+  VPC may use it. Exceptions can be listed (`allowedCIDRs`) and more ranges added
+  (`deniedCIDRs`); adding a range takes none of the built-in ones away.
 - A pod cannot teach itself addresses: a packet it sends from port 53 under a resolver's
   address is dropped (the only thing these programs drop), and an answer that entered the
   host through the pod's own interface is ignored. What remains: another pod **on the same
@@ -204,7 +209,7 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 | Value | Default | |
 |---|---|---|
 | `resolvers` | the cluster's DNS | Addresses whose answers are believed |
-| `deniedCIDRs` | none | More ranges no answer can open, besides the 11 built-in ones (link-local, loopback, multicast, reserved, documentation), which nothing listed here takes away. Private ranges are open unless listed here |
+| `deniedCIDRs` | none | More ranges no answer can open, besides the four built-in ones (link-local, loopback, this host, multicast), which nothing listed here takes away. Private ranges are open unless listed here |
 | `allowedCIDRs` | none | Exceptions inside denied ranges, such as VPC endpoint subnets when the private ranges are denied. An exception that is exactly one of the built-in ranges takes that range off the list. A range in both lists is an error. At most 128 ranges and exceptions together, the built-in ones included |
 | `vethPrefix` | `eni` | The VPC CNI's interface prefix (`AWS_VPC_K8S_CNI_VETHPREFIX`) |
 | `hold.min` | `2m` | How long an address stays after its last answer, at least |

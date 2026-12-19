@@ -15,13 +15,15 @@ fullnameOverride: ""
 # With NodeLocal DNSCache that is the cache's address.
 resolvers: []
 
-# More ranges no DNS answer can open. The ranges no service lives in (loopback, link-local
-# with instance metadata and the node's agents, multicast, reserved, documentation; 11
-# ranges) are denied without being listed, and nothing listed here takes one away: a name
-# that resolves into one of them is left to the NetworkPolicies.
+# More ranges no DNS answer can open. Four are denied without being listed, the ones AWS
+# lets no VPC use: link-local (169.254.0.0/16, where instance metadata and the node's own
+# services answer with nothing but the pod's egress rules in front of them), 0.0.0.0/8,
+# 127.0.0.0/8 and 224.0.0.0/4. Nothing listed here takes one away: a name that resolves
+# into one of them is left to the NetworkPolicies.
 #
-# Private ranges are not among them: a name that resolves to a VPC endpoint, a Service or
-# an internal host is learned like any other. For names that lead to the internet only:
+# Every other range is open, private ones included: a name that resolves to a VPC
+# endpoint, a Service or an internal host is learned like any other. For names that lead
+# to the internet only:
 #   deniedCIDRs: [10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16]
 deniedCIDRs: []
 # Exceptions inside the denied ranges, for instance the subnets that hold VPC endpoints
