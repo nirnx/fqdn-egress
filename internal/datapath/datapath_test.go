@@ -4,13 +4,14 @@ package datapath
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1436,7 +1437,8 @@ func TestDeniedRangesAfterInterruptedReplacements(t *testing.T) {
 // so often in a connection's life, so cutting one does not depend on the agent finding it
 // in a table that the pods fill.
 func TestConnectionsEndWithTheirRule(t *testing.T) {
-	const recheck = 200 * time.Millisecond
+	// Well below the default, so that a program that went by the default would fail this.
+	const recheck = 60 * time.Millisecond
 	h := load(t, func(o *Options) { o.FlowRecheck = recheck })
 	h.rules(h.if1, "example.com example.org", 443)
 	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
@@ -1451,7 +1453,8 @@ func TestConnectionsEndWithTheirRule(t *testing.T) {
 	flow := func(to netip.Addr, port uint16) (fqdnFlowVal, error) {
 		var v fqdnFlowVal
 		k := fqdnFlowKey{Ifindex: h.if1, PodAddr: be32(pod), PeerAddr: be32(to), PodPort: htons(port), PeerPort: htons(443)}
-		return v, h.d.maps.FqdnFlows.Lookup(&k, &v)
+		err := h.d.maps.FqdnFlows.Lookup(&k, &v)
+		return v, err
 	}
 	f, err := flow(public, 51000)
 	if err != nil {
@@ -1466,15 +1469,12 @@ func TestConnectionsEndWithTheirRule(t *testing.T) {
 		t.Fatalf("the test took the connection out of the table itself: %v", err)
 	}
 	// The programs take a rule to be in force for a while without asking again.
-	time.Sleep(recheck + 50*time.Millisecond)
+	time.Sleep(recheck + 60*time.Millisecond)
 	if got := in(public, 51000); got != next {
 		t.Errorf("a packet to the pod on a connection whose rule is gone: %#x", got)
 	}
 	if got := out(public, 51000); got != next {
 		t.Errorf("a packet from the pod on a connection whose rule is gone: %#x", got)
-	}
-	if _, err := flow(public, 51000); !errors.Is(err, ebpf.ErrKeyNotExist) {
-		t.Errorf("a connection nothing vouches for stayed in the table: %v", err)
 	}
 	if in(public2, 51001) != pass || out(public2, 51001) != pass {
 		t.Error("the connection of the rule that stayed is not passed")
@@ -1488,6 +1488,9 @@ func TestConnectionTakenOverByAnotherRule(t *testing.T) {
 	h.rules(h.if1, "example.com example.org", 443)
 	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
 	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 51000, syn|ack)); got != pass {
+		t.Fatalf("the connection was not opened through the first name: %#x", got)
+	}
 	h.resolve(h.if1, "example.org", record{a: public, ttl: 3600})
 	h.rules(h.if1, "example.org", 443)
 	if got := h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)); got != next {
@@ -1516,7 +1519,10 @@ func TestScanSeesEverything(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var wrote, failed atomic.Uint64
 	stop, done := make(chan struct{}), make(chan struct{})
+	halt := sync.OnceFunc(func() { close(stop); <-done })
+	defer halt()
 	go func() {
 		defer close(done)
 		for i := uint32(0); ; i++ {
@@ -1526,8 +1532,11 @@ func TestScanSeesEverything(t *testing.T) {
 			default:
 			}
 			k := fqdnFlowKey{Ifindex: 2, PeerAddr: i % 512}
-			_ = m.Put(&k, &fqdnFlowVal{Expires: 1})
-			_ = m.Delete(&k)
+			if m.Put(&k, &fqdnFlowVal{Expires: 1}) != nil || m.Delete(&k) != nil {
+				failed.Add(1)
+			} else {
+				wrote.Add(1)
+			}
 		}
 	}()
 	check := func(what string) {
@@ -1546,6 +1555,7 @@ func TestScanSeesEverything(t *testing.T) {
 			}
 		}
 	}
+	before := wrote.Load()
 	for i := 0; i < passes; i++ {
 		check("a pass beside writes")
 	}
@@ -1553,8 +1563,10 @@ func TestScanSeesEverything(t *testing.T) {
 	defer func(n int) { scanBatch = n }(scanBatch)
 	scanBatch = 1
 	check("a pass that begins with room for one entry")
-	close(stop)
-	<-done
+	halt()
+	if n := wrote.Load() - before; n < passes || failed.Load() != 0 {
+		t.Fatalf("the passes had %d writes beside them and %d writes failed: that is no test", n, failed.Load())
+	}
 	var v fqdnFlowVal
 	for i := uint32(0); i < stable; i++ {
 		if err := m.Lookup(&fqdnFlowKey{Ifindex: 1, PeerAddr: i}, &v); err != nil {
@@ -1562,7 +1574,7 @@ func TestScanSeesEverything(t *testing.T) {
 		}
 	}
 
-	// And what deletes by such a pass leaves nothing behind in a map that is full.
+	// And what deletes by such a pass leaves nothing behind.
 	kept, err := deleteWhere(m, func(k *fqdnFlowKey, _ *fqdnFlowVal) bool { return k.Ifindex == 1 && k.PeerAddr%2 == 0 })
 	if err != nil || kept != stable/2 {
 		t.Fatalf("deleting half: kept %d, %v", kept, err)
@@ -1581,7 +1593,7 @@ func TestScanSeesEverything(t *testing.T) {
 // What the agent shows of a pod's connections is what the programs still pass: an entry
 // in the table whose rule is gone is not a connection.
 func TestSnapshotCountsWhatIsPassed(t *testing.T) {
-	h := load(t, nil)
+	h := load(t, func(o *Options) { o.FlowRecheck = 0 })
 	h.rules(h.if1, "example.com", 443)
 	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
 	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
@@ -1591,13 +1603,12 @@ func TestSnapshotCountsWhatIsPassed(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The same connection twice more: under a rule that no name has, and to a port that
-	// its rule does not have, neither looked up yet.
+	// its rule does not have.
 	stray, port := k, k
 	stray.PodPort, port.PeerPort = htons(51001), htons(8443)
 	if err := h.d.maps.FqdnFlows.Put(&stray, &fqdnFlowVal{Expires: f.Expires, Rule: f.Rule + 1}); err != nil {
 		t.Fatal(err)
 	}
-	f.Seen = 0
 	if err := h.d.maps.FqdnFlows.Put(&port, &f); err != nil {
 		t.Fatal(err)
 	}
@@ -1639,5 +1650,103 @@ func TestConnectionEndsAtTheNextLook(t *testing.T) {
 	}
 	if got := h.fromPod(h.if1, tcp(pod, public, 51000, 443, ack)); got != next {
 		t.Errorf("the next packet from the pod: %#x", got)
+	}
+}
+
+// Between two looks at its rule a connection is passed without one: with a long time
+// between looks, a connection goes on although its rule has left. That is the bound the
+// time sets, and what keeps a second lookup out of the path of every packet.
+func TestConnectionIsNotLookedUpForEveryPacket(t *testing.T) {
+	h := load(t, func(o *Options) { o.FlowRecheck = time.Minute })
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	h.fromPod(h.if1, tcp(pod, public, 51000, 443, syn))
+	var f fqdnFlowVal
+	k := fqdnFlowKey{Ifindex: h.if1, PodAddr: be32(pod), PeerAddr: be32(public), PodPort: htons(51000), PeerPort: htons(443)}
+	if err := h.d.maps.FqdnFlows.Lookup(&k, &f); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.d.maps.FqdnLive.Delete(&fqdnLiveKey{Ifindex: h.if1, Rule: f.Rule}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if h.toPod(h.if1, tcp(public, pod, 443, 51000, ack)) != pass || h.fromPod(h.if1, tcp(pod, public, 51000, 443, ack)) != pass {
+			t.Fatal("a connection was looked up again within the time between looks")
+		}
+	}
+	// A new connection is another matter: that is always looked up.
+	if h.connects(h.if1, public, 443) {
+		t.Error("a new connection through a rule that has left")
+	}
+}
+
+// A SYN that is sent again after its address has run out opens nothing, and does not take
+// away the flow the first one opened: the answer to that one still gets through.
+func TestSYNSentAgainAfterTheAddressRanOut(t *testing.T) {
+	h := load(t, func(o *Options) { o.MinHold = time.Second })
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 1})
+	if !h.connects(h.if1, public, 443) {
+		t.Fatal("not passed")
+	}
+	time.Sleep(2200 * time.Millisecond)
+	if h.connects(h.if1, public, 443) {
+		t.Fatal("the address did not run out: this tests nothing")
+	}
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 50000, syn|ack)); got != pass {
+		t.Errorf("the answer to the first SYN after a second one was refused: %#x", got)
+	}
+	if got := h.fromPod(h.if1, tcp(pod, public, 50000, 443, ack)); got != pass {
+		t.Errorf("the connection's next packet: %#x", got)
+	}
+}
+
+// Both programs write one word of a flow, on different CPUs: the closing flag is not lost
+// to a look at the rule that happens beside it.
+func TestClosingFlagSurvivesALook(t *testing.T) {
+	h := load(t, func(o *Options) { o.FlowRecheck = 0; o.FlowIdle = time.Hour; o.FlowLinger = time.Second })
+	h.rules(h.if1, "example.com", 443)
+	h.resolve(h.if1, "example.com", record{a: public, ttl: 3600})
+	if !h.connects(h.if1, public, 443) {
+		t.Fatal("not passed")
+	}
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 50000, fin|ack)); got != pass {
+		t.Fatalf("the closing packet: %#x", got)
+	}
+	// Every packet looks the rule up here, and writes the time of that beside the flag.
+	for i := 0; i < 3; i++ {
+		if got := h.fromPod(h.if1, tcp(pod, public, 50000, 443, ack)); got != pass {
+			t.Fatalf("a packet right after the close: %#x", got)
+		}
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if got := h.toPod(h.if1, tcp(public, pod, 443, 50000, ack)); got != next {
+		t.Errorf("a closed flow outlived its second after packets that looked its rule up: %#x", got)
+	}
+}
+
+func TestLoadRefusesTimesItCannotKeep(t *testing.T) {
+	if os.Geteuid() != 0 {
+		lacking(t, "needs root")
+	}
+	dir, err := os.MkdirTemp("/sys/fs/bpf", "fqdn-egress-test-")
+	if err != nil {
+		lacking(t, "no BPF file system: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	for what, tweak := range map[string]func(*Options){
+		"a negative idle time":      func(o *Options) { o.FlowIdle = -time.Second },
+		"a negative time to linger": func(o *Options) { o.FlowLinger = -time.Second },
+		"a negative time to hold":   func(o *Options) { o.MinHold = -time.Second },
+		"an idle time of a year":    func(o *Options) { o.FlowIdle = 365 * 24 * time.Hour },
+		"an hour between looks":     func(o *Options) { o.FlowRecheck = time.Hour },
+		"a negative time of looks":  func(o *Options) { o.FlowRecheck = -time.Millisecond },
+	} {
+		opts := Defaults(dir)
+		tweak(&opts)
+		if d, err := Load(opts); err == nil {
+			d.Close()
+			t.Errorf("%s was accepted", what)
+		}
 	}
 }

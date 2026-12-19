@@ -70,9 +70,15 @@ func Load(opts Options) (*Datapath, error) {
 	}
 	// The programs keep the time of a flow's last look at its rule in ticks that wrap after
 	// 104 days, and rely on no flow staying silent in the table for anything like that.
-	if opts.FlowIdle > 60*24*time.Hour || opts.FlowRecheck < 0 || opts.FlowRecheck > time.Minute {
+	if opts.FlowIdle > 60*24*time.Hour || opts.FlowRecheck > time.Minute {
 		return nil, fmt.Errorf("a flow's idle time of %s or the time between looks at its rule of %s: at most 60 days and a minute",
 			opts.FlowIdle, opts.FlowRecheck)
+	}
+	// A negative time would reach the programs as a very long one.
+	for _, d := range []time.Duration{opts.FlowIdle, opts.FlowLinger, opts.FlowRecheck, opts.QueryWait, opts.MinHold, opts.MaxHold} {
+		if d < 0 {
+			return nil, fmt.Errorf("a negative time among the options: %+v", opts)
+		}
 	}
 	spec, err := loadFqdn()
 	if err != nil {

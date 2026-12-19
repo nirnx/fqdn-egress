@@ -33,7 +33,8 @@ var DefaultDenied = []string{
 // DeniedRanges gives the ranges no DNS answer can open and the exceptions inside them:
 // DefaultDenied and more, and exceptions. More ranges never take the place of the default
 // ones, so that denying one range more does not open the private ranges. An exception that
-// is exactly a default range takes that range off the list.
+// is exactly a default range takes that range off the list, and stays an exception, for a
+// wider range that is denied may hold it.
 func DeniedRanges(more, exceptions []netip.Prefix) (denied, excepted []netip.Prefix, err error) {
 	defaults, err := ParsePrefixes(DefaultDenied)
 	if err != nil {
@@ -43,9 +44,8 @@ func DeniedRanges(more, exceptions []netip.Prefix) (denied, excepted []netip.Pre
 	for _, e := range exceptions {
 		if slices.Contains(defaults, e) && !slices.Contains(more, e) {
 			lifted[e] = true
-		} else {
-			excepted = append(excepted, e)
 		}
+		excepted = append(excepted, e)
 	}
 	for _, p := range defaults {
 		if !lifted[p] {

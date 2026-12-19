@@ -100,8 +100,7 @@ struct flow_key {
 
 /* Sixteen bytes: with its key and the table's own fields an entry is 80 bytes,
  * which lies on two cache lines wherever it starts, and a larger one would at
- * times lie on three. It is also what earlier versions pinned, with the flag
- * where bit 0 is now, so an upgrade keeps the table. */
+ * times lie on three. */
 struct flow_val {
 	__u64 expires;		/* clock() at which the flow is forgotten */
 	__u32 seen;		/* bit 0: a FIN or RST was seen. The rest: ticks() when its
@@ -380,22 +379,25 @@ static __always_inline __u32 ticks(__u64 now)
 
 static __always_inline int flow_counts(__u32 ifindex, struct flow_val *f, __be16 port, __u64 now)
 {
-	__u32 t = ticks(now);
+	__u32 seen = f->seen, t = ticks(now);
 
-	if ((t - (f->seen & ~FLOW_CLOSING)) >> 1 < (__u32)(flow_recheck_ns >> TICK_SHIFT))
+	if ((t - (seen & ~FLOW_CLOSING)) >> 1 < (__u32)(flow_recheck_ns >> TICK_SHIFT))
 		return 1;
 	if (!fqdn_alive(ifindex, f->rule, port))
 		return 0;
-	f->seen = t | (f->seen & FLOW_CLOSING);
+	/* Both directions write this word, on different CPUs. If it changed since
+	 * it was read, the other one's look or its FIN stands, and the next packet
+	 * looks again. */
+	__sync_val_compare_and_swap(&f->seen, seen, t | (seen & FLOW_CLOSING));
 	return 1;
 }
 
 /* A flow lives while its packets keep coming, and only briefly once either
- * side has closed it. */
+ * side has closed it. f is in the table. */
 static __always_inline void touch(struct flow_val *f, const struct tcphdr *tcp, __u64 now)
 {
 	if (tcp->fin || tcp->rst)
-		f->seen |= FLOW_CLOSING;
+		__sync_fetch_and_or(&f->seen, FLOW_CLOSING);
 	f->expires = now + ((f->seen & FLOW_CLOSING) ? flow_linger_ns : flow_idle_ns);
 }
 
@@ -926,11 +928,8 @@ int fqdn_from_pod(struct __sk_buff *skb)
 	ak.addr = ip->daddr;
 	ak.port = tcp->dest;
 	av = bpf_map_lookup_elem(&fqdn_allowed, &ak);
-	if (!av) {
-		if (f)
-			bpf_map_delete_elem(&fqdn_flows, &fk);
+	if (!av)
 		return TCX_NEXT;
-	}
 	/* Of the rules that still count, the one whose word lasts longest is the one
 	 * the flow goes by. */
 	for (i = 0; i < SLOTS; i++) {
@@ -942,14 +941,15 @@ int fqdn_from_pod(struct __sk_buff *skb)
 		until = u;
 		fresh.rule = rule;
 	}
-	if (!until) {
-		/* What is left of a flow nothing vouches for any more. */
-		if (f)
-			bpf_map_delete_elem(&fqdn_flows, &fk);
+	/* A flow that is there stays as it is: a SYN sent again after the address
+	 * ran out must not take away the flow its first one opened, and a flow whose
+	 * rule is gone is passed by neither program and goes at the agent's sweep. */
+	if (!until)
 		return TCX_NEXT;
-	}
 	fresh.seen = ticks(now);
-	touch(&fresh, tcp, now);
+	if (tcp->fin || tcp->rst)
+		fresh.seen |= FLOW_CLOSING;
+	fresh.expires = now + ((fresh.seen & FLOW_CLOSING) ? flow_linger_ns : flow_idle_ns);
 	bpf_map_update_elem(&fqdn_flows, &fk, &fresh, BPF_ANY);
 	count(tcp->syn && !tcp->ack ? C_OUT_NEW : C_OUT_RESUMED);
 	return TCX_PASS;

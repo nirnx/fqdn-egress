@@ -81,21 +81,22 @@ connections, and go on learning; only pods that start in that time wait for it.
 - A name or port that leaves a pod's rules stops counting within about a second: the
   addresses learned for it open nothing more and the connections opened through it are
   cut. The agent does both as soon as it sees the change. Cutting a connection does not
-  depend on the agent finding it in a table the pods fill, though: the programs look up
-  the rule behind every connection again four times a second, so a connection outlives
-  its rule by a quarter of a second at most once the agent's one write has taken the rule
-  out of force. Connections through the pod's other names go on. Should the agent fail or
-  stop in the middle of a change, its next sweep (every `resync`, 30 seconds) puts in
-  force what the rules of then say.
+  depend on the agent finding it in a table the pods fill, though: a packet that comes
+  about a quarter of a second or more after the programs last looked up the rule behind
+  its connection makes them look again, so once the agent's one write has taken a rule
+  out of force, its connections carry packets for about that long at most. Connections
+  through the pod's other names go on. Should the agent fail or stop in the middle of a
+  change, its next sweep (every `resync`, 30 seconds) puts in force what the rules of
+  then say.
 - A name that comes back later starts with nothing: it learns from the pod's next lookup.
-  A port that comes back to a name that stayed counts again for the addresses that name
-  still holds.
+  A port that comes back to a name that stayed counts again for what was learned for that
+  port before it left and is still held.
 - An address that several of the pod's names resolve to stays for as long as one of them
   vouches for it. Four names can vouch for one address and port at a time; a fifth takes
   the place of the one whose time runs out first, and that one vouches again at its next
   lookup. A connection goes by one name. When that name leaves the rules, the connection
-  goes on only if another of the pod's names vouches for the same address and port at that
-  moment: the pod's next packet carries it over. Otherwise it is cut.
+  goes on only if another of the pod's names vouches for the same address and port when
+  the pod sends its next packet, which carries it over. Otherwise it is cut.
 
 Pods on the host's network have no interface of their own and cannot be covered; the agent
 puts a warning event on such a pod if a policy selects it. It does the same for a pod that
@@ -189,8 +190,8 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 | Value | Default | |
 |---|---|---|
 | `resolvers` | the cluster's DNS | Addresses whose answers are believed |
-| `deniedCIDRs` | none | More ranges no answer can open, besides the 15 non-public ranges, which are always denied |
-| `allowedCIDRs` | none | Exceptions inside denied ranges, such as VPC endpoint subnets. An exception that is exactly one of the built-in ranges takes that range off the list. At most 128 ranges and exceptions together, the built-in ones included |
+| `deniedCIDRs` | none | More ranges no answer can open, besides the 15 non-public ranges, which nothing listed here takes away |
+| `allowedCIDRs` | none | Exceptions inside denied ranges, such as VPC endpoint subnets. An exception that is exactly one of the built-in ranges takes that range off the list. A range in both lists is an error. At most 128 ranges and exceptions together, the built-in ones included |
 | `vethPrefix` | `eni` | The VPC CNI's interface prefix (`AWS_VPC_K8S_CNI_VETHPREFIX`) |
 | `hold.min` | `2m` | How long an address stays after its last answer, at least |
 | `flows.idle` | `15m` | How long a silent connection is remembered |
@@ -272,9 +273,9 @@ with cold caches and the statistics' own cost in it.
 For comparison, the policy agent's own programs on the same interface took 360 to 380 ns a
 packet in bulk traffic and 510 to 590 ns in sparse traffic.
 
-Whether the rule behind a connection is still in force is looked up four times a second in
-a connection's life and not for every packet. Looked up for every packet it was 35 ns more
-of the program alone, and 30 to 70 ns more a packet in live bulk traffic.
+Whether the rule behind a connection is still in force is looked up about every quarter
+of a second of a connection's life and not for every packet. Looked up for every packet it
+was 35 ns more of the program alone, and 30 to 70 ns more a packet in live bulk traffic.
 
 **End to end**, four rounds of each, in turns. "By name" is traffic fqdn-egress passes, which
 skips the policy agent's programs on the pod's interface; "both" is a pod that has

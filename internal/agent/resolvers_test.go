@@ -66,8 +66,13 @@ func TestDeniedRanges(t *testing.T) {
 		t.Errorf("an exception inside a range: %v", excepted)
 	}
 	denied, excepted, _ = DeniedRanges(nil, p("100.64.0.0/10", "10.9.0.0/24"))
-	if has(denied, "100.64.0.0/10") || len(denied) != len(defaults)-1 || len(excepted) != 1 || has(excepted, "100.64.0.0/10") {
+	if has(denied, "100.64.0.0/10") || len(denied) != len(defaults)-1 || len(excepted) != 2 || !has(excepted, "100.64.0.0/10") {
 		t.Errorf("an exception that is a whole default range: %v %v", denied, excepted)
+	}
+	// Under a wider range that is denied, the default goes and the exception has to stay.
+	denied, excepted, _ = DeniedRanges(p("0.0.0.0/0"), p("10.0.0.0/8"))
+	if has(denied, "10.0.0.0/8") || !has(denied, "0.0.0.0/0") || !has(excepted, "10.0.0.0/8") {
+		t.Errorf("an exception that is a default range under a wider denied one: %v %v", denied, excepted)
 	}
 	// Said both ways it is left for the datapath to refuse.
 	denied, excepted, _ = DeniedRanges(p("100.64.0.0/10"), p("100.64.0.0/10"))
