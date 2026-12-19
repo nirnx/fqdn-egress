@@ -9,20 +9,21 @@ import (
 	"strings"
 )
 
-// DefaultDenied are the ranges no DNS answer opens unless an exception says otherwise:
-// everything that is not an address on the internet. A name that resolves into the cluster
-// or the network around it would otherwise get past the NetworkPolicies that govern them.
+// DefaultDenied are the ranges no DNS answer opens unless an exception says otherwise: the
+// ones no service a name stands for lives in. Link-local is the one that matters: instance
+// metadata and the node's credential and DNS agents are there, and a name that resolved to
+// them would hand a pod what no NetworkPolicy lets it reach.
+//
+// The private ranges are not here. A name that resolves into the cluster, the VPC or a
+// network peered with it (a VPC endpoint, a Service, an internal host) is learned like any
+// other; Private is the list for whoever wants names to lead to the internet only.
 var DefaultDenied = []string{
 	"0.0.0.0/8",       // this network
-	"10.0.0.0/8",      // private
-	"100.64.0.0/10",   // shared address space
 	"127.0.0.0/8",     // loopback
 	"169.254.0.0/16",  // link-local: instance metadata, node-local services
-	"172.16.0.0/12",   // private
 	"192.0.0.0/24",    // protocol assignments
 	"192.0.2.0/24",    // documentation
 	"192.88.99.0/24",  // what was the 6to4 relay anycast
-	"192.168.0.0/16",  // private
 	"198.18.0.0/15",   // benchmarking
 	"198.51.100.0/24", // documentation
 	"203.0.113.0/24",  // documentation
@@ -30,9 +31,18 @@ var DefaultDenied = []string{
 	"240.0.0.0/4",     // reserved, broadcast
 }
 
+// Private are the ranges of private networks: RFC 1918 and the shared address space, which
+// EKS clusters use for pods. They are learned unless they are listed as denied.
+var Private = []string{
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+}
+
 // DeniedRanges gives the ranges no DNS answer can open and the exceptions inside them:
 // DefaultDenied and more, and exceptions. More ranges never take the place of the default
-// ones, so that denying one range more does not open the private ranges. An exception that
+// ones, so that denying one range more does not open link-local. An exception that
 // is exactly a default range takes that range off the list, and stays an exception, for a
 // wider range that is denied may hold it.
 func DeniedRanges(more, exceptions []netip.Prefix) (denied, excepted []netip.Prefix, err error) {

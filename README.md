@@ -121,10 +121,19 @@ name**. It does not look at TLS or HTTP.
   (`dns_records_unrelated`). A resolver that rewrites questions and answers with other
   names than it was asked about teaches nothing either. Of one answer the first 32 records
   are read and a chain of seven aliases is followed.
-- Addresses in private, link-local and other non-public ranges are never learned, so a
-  name that resolves into the cluster or the VPC cannot get a pod past the NetworkPolicies
-  that govern them. Exceptions can be listed (`allowedCIDRs`) and more ranges added
-  (`deniedCIDRs`); adding a range takes none of the built-in ones away.
+- A name may resolve to a private address (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `100.64.0.0/10`): a VPC endpoint, a Service, a host in a peered
+  network. It is learned like any other, and the connection gets past the pod's own egress
+  NetworkPolicies, as every connection passed here does. What the other side lets in still
+  holds: a connection that arrives at a pod is always left to the policy engine, so the
+  destination pod's ingress NetworkPolicy judges it, and a security group judges what is
+  not a pod. Whoever runs the DNS of an allowed name decides where it leads, inside
+  included. For names that lead to the internet only, list the four ranges in
+  `deniedCIDRs`, with the exceptions (the subnets of VPC endpoints, say) in `allowedCIDRs`.
+- Addresses in link-local, loopback, multicast, reserved and documentation ranges are
+  never learned: instance metadata and the node's credential and DNS agents are there.
+  Exceptions can be listed (`allowedCIDRs`) and more ranges added (`deniedCIDRs`); adding
+  a range takes none of the built-in ones away.
 - A pod cannot teach itself addresses: a packet it sends from port 53 under a resolver's
   address is dropped (the only thing these programs drop), and an answer that entered the
   host through the pod's own interface is ignored. What remains: another pod **on the same
@@ -195,8 +204,8 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 | Value | Default | |
 |---|---|---|
 | `resolvers` | the cluster's DNS | Addresses whose answers are believed |
-| `deniedCIDRs` | none | More ranges no answer can open, besides the 15 non-public ranges, which nothing listed here takes away |
-| `allowedCIDRs` | none | Exceptions inside denied ranges, such as VPC endpoint subnets. An exception that is exactly one of the built-in ranges takes that range off the list. A range in both lists is an error. At most 128 ranges and exceptions together, the built-in ones included |
+| `deniedCIDRs` | none | More ranges no answer can open, besides the 11 built-in ones (link-local, loopback, multicast, reserved, documentation), which nothing listed here takes away. Private ranges are open unless listed here |
+| `allowedCIDRs` | none | Exceptions inside denied ranges, such as VPC endpoint subnets when the private ranges are denied. An exception that is exactly one of the built-in ranges takes that range off the list. A range in both lists is an error. At most 128 ranges and exceptions together, the built-in ones included |
 | `vethPrefix` | `eni` | The VPC CNI's interface prefix (`AWS_VPC_K8S_CNI_VETHPREFIX`) |
 | `hold.min` | `2m` | How long an address stays after its last answer, at least |
 | `flows.idle` | `15m` | How long a silent connection is remembered |
