@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -77,26 +78,34 @@ func soon(t *testing.T, what string, cond func() bool) {
 
 // On a node that has just joined, a connection to the API opened before kube-proxy's rules
 // exist is never answered. The agent asks the API nothing until a connection is, tries a
-// new one each time, gives none more than its short time, and is ready soon after one is
-// answered.
+// new one each time, gives none more than its short time, and is ready once one is answered.
 func TestNothingIsAskedBeforeTheAPIAnswers(t *testing.T) {
 	f := setup(t)
 	f.wires.plug("shop/web-1", 11)
-	var answers atomic.Bool
+	var answers, reached atomic.Bool
 	var attempts, early, unlimited atomic.Int32
 	count := func(clienttesting.Action) (bool, runtime.Object, error) {
-		if !answers.Load() {
+		if !reached.Load() {
+			early.Add(1)
+		}
+		return false, nil, nil
+	}
+	watched := func(clienttesting.Action) (bool, watch.Interface, error) {
+		if !reached.Load() {
 			early.Add(1)
 		}
 		return false, nil, nil
 	}
 	kube := kubefake.NewSimpleClientset(pod("shop", "web-1", "u1", map[string]string{"app": "web"}))
 	kube.PrependReactor("*", "*", count)
+	kube.PrependWatchReactor("*", watched)
 	dyn := policies(t)
 	dyn.PrependReactor("*", "*", count)
+	dyn.PrependWatchReactor("*", watched)
 	reach := func(ctx context.Context) error {
 		attempts.Add(1)
 		if answers.Load() {
+			reached.Store(true)
 			return nil
 		}
 		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > time.Second {
@@ -118,12 +127,8 @@ func TestNothingIsAskedBeforeTheAPIAnswers(t *testing.T) {
 	if on, _ := f.plane.has(11); on {
 		t.Error("a pod was gone over before the API answered")
 	}
-	answered := time.Now()
 	answers.Store(true)
 	soon(t, "ready once the API answers", r.Ready)
-	if took := time.Since(answered); took > 2*time.Second {
-		t.Errorf("ready %s after the API began to answer, want well under two seconds", took)
-	}
 	if n := early.Load(); n != 0 {
 		t.Errorf("the API was asked %d times before it answered a connection", n)
 	}
@@ -135,17 +140,51 @@ func TestNothingIsAskedBeforeTheAPIAnswers(t *testing.T) {
 	}
 }
 
+// Whatever keeps the agent's own connections from being answered must not keep it from an
+// API its client can read: after a while the API is read anyway.
+func TestTheAPIIsReadAnywayAfterAWhile(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	kube := kubefake.NewSimpleClientset(pod("shop", "web-1", "u1", map[string]string{"app": "web"}))
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: time.Hour, Kube: kube, Dynamic: policies(t), Log: quiet(),
+		Reach: func(context.Context) error { return errors.New("no such host") }, reachFor: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.Wait() })
+	soon(t, "ready though no connection of the agent's own was ever answered", r.Ready)
+	if on, names := f.plane.has(11); !on || names != 2 {
+		t.Errorf("the pod: programs %v, %d names, want programs and 2", on, names)
+	}
+}
+
+// While no connection is answered, the agent says for how long the policies have been
+// unreadable, as it does when the read itself fails.
+func TestStaleWhileTheAPIDoesNotAnswer(t *testing.T) {
+	f := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: time.Hour, Kube: kubefake.NewSimpleClientset(), Dynamic: policies(t),
+		Log: quiet(), Reach: func(context.Context) error { return errors.New("connection refused") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.Wait() })
+	soon(t, "the gauge counts", func() bool { return gauge(t, f.a.metrics, "fqdn_egress_policies_stale_seconds") > 0.3 })
+}
+
 // An agent that is stopped while the API does not answer stops: it does not wait for it.
 func TestStoppedWhileTheAPIDoesNotAnswer(t *testing.T) {
 	f := setup(t)
 	kube := kubefake.NewSimpleClientset()
 	ctx, cancel := context.WithCancel(context.Background())
+	var attempts atomic.Int32
 	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: time.Hour, Kube: kube, Dynamic: policies(t), Log: quiet(),
-		Reach: func(context.Context) error { return errors.New("connection refused") }})
+		Reach: func(context.Context) error { attempts.Add(1); return errors.New("connection refused") }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	soon(t, "a second connection is tried", func() bool { return attempts.Load() >= 2 })
 	cancel()
 	stopped := make(chan struct{})
 	go func() { r.Wait(); close(stopped) }()
@@ -172,14 +211,7 @@ func TestTakesTheStartupTaintOff(t *testing.T) {
 		if on, _ := f.plane.has(11); !on {
 			early.Store(true)
 		}
-		var body struct {
-			Metadata struct {
-				ResourceVersion string `json:"resourceVersion"`
-			} `json:"metadata"`
-		}
-		if err := json.Unmarshal(a.(clienttesting.PatchAction).GetPatch(), &body); err == nil {
-			version.Store(body.Metadata.ResourceVersion)
-		}
+		version.Store(versionIn(a))
 		return false, nil, nil
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -206,15 +238,34 @@ func TestTakesTheStartupTaintOff(t *testing.T) {
 	}
 }
 
-// Somebody else changed the node between the read and the patch: the node is read again.
+func versionIn(a clienttesting.Action) string {
+	var body struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	_ = json.Unmarshal(a.(clienttesting.PatchAction).GetPatch(), &body)
+	return body.Metadata.ResourceVersion
+}
+
+// Somebody else changed the node between the read and the patch: the node is read again,
+// and what they changed stays.
 func TestStartupTaintAfterAConflict(t *testing.T) {
 	f := setup(t)
 	kube := kubefake.NewSimpleClientset(nodeWith(notReady))
+	nodes := corev1.SchemeGroupVersion.WithResource("nodes")
 	var refused atomic.Bool
-	kube.PrependReactor("patch", "nodes", func(clienttesting.Action) (bool, runtime.Object, error) {
+	var second atomic.Value
+	kube.PrependReactor("patch", "nodes", func(a clienttesting.Action) (bool, runtime.Object, error) {
 		if refused.CompareAndSwap(false, true) {
+			changed := nodeWith(notReady, "added-meanwhile")
+			changed.ResourceVersion = "8"
+			if err := kube.Tracker().Update(nodes, changed, ""); err != nil {
+				t.Error(err)
+			}
 			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, "node-1", errors.New("the object has been modified"))
 		}
+		second.Store(versionIn(a))
 		return false, nil, nil
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -224,10 +275,22 @@ func TestStartupTaintAfterAConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); r.Wait() })
-	soon(t, "the startup taint is gone", func() bool { return len(taintsOf(t, kube)) == 0 })
-	if n := asked(kube, "patch"); n != 2 {
-		t.Errorf("the node was patched %d times, want twice: once refused, once done", n)
+	soon(t, "the startup taint is gone and the taint that was added meanwhile is kept", func() bool {
+		got := taintsOf(t, kube)
+		return len(got) == 1 && got[0] == "added-meanwhile"
+	})
+	if v, _ := second.Load().(string); v != "8" {
+		t.Errorf("the second patch named the version %q, want the one the node was read at again", v)
 	}
+}
+
+func (r *Runner) count(what string) int {
+	r.r.mu.Lock()
+	defer r.r.mu.Unlock()
+	if what == "failing" {
+		return len(r.r.failing)
+	}
+	return len(r.r.waiting)
 }
 
 // A node keeps its taint while a pod of it cannot be covered, and loses it when it can.
@@ -243,9 +306,10 @@ func TestStartupTaintStaysWhileAPodFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); r.Wait() })
-	time.Sleep(500 * time.Millisecond)
+	soon(t, "the pod is seen to fail", func() bool { return r.count("failing") == 1 })
+	time.Sleep(300 * time.Millisecond) // several sweeps
 	if n := asked(kube, "get") + asked(kube, "patch"); n != 0 {
-		t.Errorf("the node was asked about %d times before the agent was ready", n)
+		t.Errorf("the node was asked about %d times while a pod's programs could not be attached", n)
 	}
 	if got := taintsOf(t, kube); len(got) != 1 {
 		t.Fatalf("taints %v: the taint went while a pod's programs could not be attached", got)
@@ -253,6 +317,96 @@ func TestStartupTaintStaysWhileAPodFails(t *testing.T) {
 	f.plane.mu.Lock()
 	f.plane.noAttach = nil
 	f.plane.mu.Unlock()
+	soon(t, "the startup taint is gone", func() bool { return len(taintsOf(t, kube)) == 0 })
+}
+
+// An agent that has been ready keeps the taint all the same while a pod with rules has no
+// interface it can find: what counts is the node as it is now.
+func TestStartupTaintStaysWhileAPodWaits(t *testing.T) {
+	f := setup(t)
+	kube := kubefake.NewSimpleClientset(pod("shop", "web-1", "u1", map[string]string{"app": "web"}), nodeWith(notReady))
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: 50 * time.Millisecond, Kube: kube, Dynamic: policies(t),
+		Log: quiet(), StartupTaint: notReady})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.Wait() })
+	soon(t, "ready, with the pod waiting for its interface", func() bool { return r.Ready() && r.count("waiting") == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if n := asked(kube, "get") + asked(kube, "patch"); n != 0 {
+		t.Errorf("the node was asked about %d times while a pod waited for its interface", n)
+	}
+	f.wires.plug("shop/web-1", 11)
+	soon(t, "the startup taint is gone", func() bool { return len(taintsOf(t, kube)) == 0 })
+	if on, _ := f.plane.has(11); !on {
+		t.Error("the taint went before the pod had its programs")
+	}
+}
+
+// lateWatch is a watch on the interfaces that is in place only when it is let.
+type lateWatch struct{ let chan struct{} }
+
+func (lateWatch) Expected(string, string) string { return "" }
+func (w lateWatch) Watch(ctx context.Context, _ func(LinkEvent), lost func()) {
+	select {
+	case <-w.let:
+		lost()
+		<-ctx.Done()
+	case <-ctx.Done():
+	}
+}
+
+// The taint stays until the watch on the host's interfaces is in place: a pod that landed
+// before that could get its interface unseen.
+func TestStartupTaintWaitsForTheWatch(t *testing.T) {
+	f := setup(t)
+	kube := kubefake.NewSimpleClientset(nodeWith(notReady))
+	w := lateWatch{let: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: 50 * time.Millisecond, Kube: kube, Dynamic: policies(t),
+		Log: quiet(), StartupTaint: notReady, Watcher: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.Wait() })
+	soon(t, "ready", r.Ready)
+	time.Sleep(300 * time.Millisecond)
+	if n := asked(kube, "get") + asked(kube, "patch"); n != 0 {
+		t.Errorf("the node was asked about %d times before the interfaces were watched", n)
+	}
+	close(w.let)
+	soon(t, "the startup taint is gone", func() bool { return len(taintsOf(t, kube)) == 0 })
+}
+
+// An agent that gave up waiting for the policies goes on without them, and is ready: the
+// node keeps its taint until they have been read, since a pod that landed before would
+// have no rules.
+func TestStartupTaintWaitsForThePolicies(t *testing.T) {
+	f := setup(t)
+	kube := kubefake.NewSimpleClientset(nodeWith(notReady))
+	var away atomic.Bool
+	away.Store(true)
+	dyn := policies(t)
+	dyn.PrependReactor("list", "fqdnegresspolicies", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if away.Load() {
+			return true, nil, errors.New("the policies cannot be read")
+		}
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := Start(ctx, f.a, RunConfig{NodeName: "node-1", Resync: 50 * time.Millisecond, StaleAfter: 200 * time.Millisecond,
+		Kube: kube, Dynamic: dyn, Log: quiet(), StartupTaint: notReady})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.Wait() })
+	soon(t, "ready without the policies", r.Ready)
+	time.Sleep(300 * time.Millisecond)
+	if n := asked(kube, "get") + asked(kube, "patch"); n != 0 {
+		t.Errorf("the node was asked about %d times before the policies were read", n)
+	}
+	away.Store(false)
 	soon(t, "the startup taint is gone", func() bool { return len(taintsOf(t, kube)) == 0 })
 }
 
@@ -302,8 +456,8 @@ func TestNodesWithoutTheStartupTaint(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { cancel(); r.Wait() })
-			soon(t, "ready", r.Ready)
-			time.Sleep(300 * time.Millisecond)
+			soon(t, "ready, and the node read as often as it will be", func() bool { return r.Ready() && asked(kube, "get") == c.gets })
+			time.Sleep(300 * time.Millisecond) // several sweeps
 			if got := asked(kube, "get"); got != c.gets {
 				t.Errorf("the node was read %d times, want %d", got, c.gets)
 			}

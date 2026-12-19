@@ -29,7 +29,7 @@ rules:
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
-  {{- if .Values.startupTaint }}
+  {{- if and .Values.startupTaint (not .Values.cleanup) }}
   # Each agent takes the startup taint off its own node. RBAC cannot hold it to that one
   # node, so this lets the agent's account change any node's labels, annotations and taints.
   - apiGroups: [""]

@@ -156,12 +156,13 @@ name**. It does not look at TLS or HTTP.
   has been so. With `stalePoliciesAfter` set, no pod has rules after that long until the
   policies can be read again; an agent that starts and can read neither pods nor policies
   for that long takes away what the agent before it left.
-- A pod that starts on a node before the agent is ready there has no programs on its
-  interface yet: its lookups are not read and its connections by name are refused, until
-  its first lookup after the agent has caught up. A client that does not try again fails.
-  The agent is ready about a second after the API answers on the node, but a pod can be
-  faster, on a node that has just joined above all. A startup taint keeps pods off a node
-  until the agent is ready there: see [Nodes that join](#nodes-that-join).
+- A pod that starts on a node before the agent has gone over it has no programs on its
+  interface yet: its lookups are not read and its connections are left to the
+  NetworkPolicies, which refuse what only a name allows, until its first lookup after the
+  agent has caught up. A client that does not try again fails. The agent goes over a node
+  as soon as it can read the API there, but a pod can be faster, on a node that has just
+  joined above all. A startup taint keeps pods off such a node: see
+  [Nodes that join](#nodes-that-join).
 - IPv4 only.
 
 ## Requirements
@@ -232,14 +233,17 @@ start before the agent has gone over the node. Two things are done about it.
 
 The agent does not wait for a connection that will never be answered. It runs on the host's
 network and talks to the API through its Service address, which leads nowhere until
-kube-proxy has written its rules; a connection opened before that gets no answer even once
-the rules are there, and the API client would wait half a minute for it before it tried
-another. So the agent first tries a new connection every fraction of a second, and reads
-the API as soon as one is answered (`the API answers` in its log says how long that took).
+kube-proxy has written its rules; a connection opened before that was seen to get no
+answer even once the rules were there, and the API client waits half a minute for it
+before it tries another. So the agent first tries a new connection every fraction of a
+second, and reads the API as soon as one is answered; when it had to wait, `the API
+answers` in its log says for how long. After 15 seconds without an answer it reads the API
+anyway and leaves the waiting to the client.
 
-A startup taint keeps pods away until then. Make new nodes join with a taint and give the
-chart its key: the agent takes the taint off its own node once every pod there has its
-programs and it watches for the pods to come. With Karpenter:
+A startup taint keeps pods away meanwhile. Make new nodes join with a taint and give the
+chart its key: the agent takes the taint off its own node when it covers the node, which
+is when it has read the pods and the policies, every pod of the node that a policy selects
+has its programs, and its watch on the host's interfaces is in place. With Karpenter:
 
 ```yaml
 # in the NodePool
@@ -260,13 +264,20 @@ startupTaint: fqdn-egress.nirnx.github.io/agent-not-ready
   `--register-with-taints`): one that is put on later leaves the gap open.
 - Set the value before the taint, or together with it: an agent that was not given the key
   leaves the taint where it is, and such a node takes no pod.
-- A node keeps the taint while the agent cannot cover a pod on it, or may not change nodes;
-  the agent's log says which, and it tries again at every resync.
+- A node keeps the taint while a pod on it that a policy selects is without its programs,
+  while the policies cannot be read, or while the agent may not change nodes. The agent's
+  log says which, and it looks again after every pod it goes over and at every resync.
+- The taint is taken off once. One that is put back later stays.
+- What the taint buys is that the agent is there first. A pod that lands afterwards gets
+  its programs when its interface appears, as on any node: in the trials that was some
+  tens of milliseconds later and before the pod's containers started, but nothing holds a
+  container back for it.
 - Pods that tolerate every taint, as most DaemonSets do, are not held back: for them the
   agent's quick start is all there is.
 - With the value set, the agent's account may `get` and `patch` nodes, all of them, since
   RBAC cannot name an agent's own node: whoever has that account's token can change any
-  node's labels, annotations and taints. Without the value it has no right on nodes.
+  node's labels, annotations and taints. Without the value, and while `cleanup` is set, it
+  has no right on nodes.
 
 ## Operate
 

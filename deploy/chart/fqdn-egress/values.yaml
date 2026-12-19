@@ -44,10 +44,11 @@ vethPrefix: eni
 # An agent that starts counts from its start, and needs the pods as well as the policies.
 stalePoliciesAfter: 0s
 
-# The key of a startup taint: the agent takes it off its own node once it is ready there.
-# A pod that starts on a new node before the agent is ready has no programs on its
-# interface, so its connections by name are refused until its next DNS lookup after the
-# agent has caught up. Nodes that join with this taint take no pod before that. The taint
+# The key of a startup taint: the agent takes it off its own node once it covers the node
+# (pods and policies read, every selected pod with its programs, the interfaces watched).
+# A pod that starts on a new node before that has no programs on its interface, so what
+# only a name allows it is refused until its next DNS lookup after the agent has caught
+# up. Nodes that join with this taint take no pod before that. The taint
 # has to be put on the nodes where they are made, for instance with Karpenter in the
 # NodePool:
 #   startupTaints: [{key: fqdn-egress.nirnx.github.io/agent-not-ready, effect: NoSchedule}]
