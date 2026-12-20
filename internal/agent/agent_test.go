@@ -183,8 +183,6 @@ type wires struct {
 	// so: as on a real host, an interface is the pod's only if the pod's address, when it
 	// has one, is routed over it.
 	routes map[string]netip.Addr
-	// asked is the address of the last Find, by pod.
-	asked map[string]netip.Addr
 }
 
 func (w *wires) Find(namespace, name string, ip netip.Addr) (Link, bool, error) {
@@ -194,10 +192,6 @@ func (w *wires) Find(namespace, name string, ip netip.Addr) (Link, bool, error) 
 		return Link{}, false, w.broken
 	}
 	key := namespace + "/" + name
-	if w.asked == nil {
-		w.asked = map[string]netip.Addr{}
-	}
-	w.asked[key] = ip
 	l, ok := w.links[key]
 	if routed, set := w.routes[key]; ok && set && ip.IsValid() && ip != routed {
 		return Link{}, false, nil
@@ -213,12 +207,6 @@ func (w *wires) route(key, addr string) {
 		w.routes = map[string]netip.Addr{}
 	}
 	w.routes[key] = netip.MustParseAddr(addr)
-}
-
-func (w *wires) askedBy(key string) netip.Addr {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.asked[key]
 }
 
 func (w *wires) plug(key string, index int) {
