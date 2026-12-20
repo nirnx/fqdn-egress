@@ -258,15 +258,16 @@ func TestNoPlaceForThePlugin(t *testing.T) {
 		files map[string]string
 		why   string
 	}{
-		"no configuration yet":   {nil, "no CNI configuration yet"},
-		"another CNI's chain":    {map[string]string{"10-other.conflist": other}, "no aws-cni plugin"},
-		"half written":           {map[string]string{"10-aws.conflist": awsConf[:len(awsConf)/2]}, "not JSON"},
-		"nothing in it":          {map[string]string{"10-aws.conflist": ""}, "not JSON"},
-		"not a chain at all":     {map[string]string{"10-aws.conflist": `["aws-cni"]`}, "not a JSON object"},
-		"a single plugin":        {map[string]string{"10-aws.conf": `{"cniVersion":"0.4.0","type":"aws-cni"}`}, "single plugin"},
-		"no chain in the file":   {map[string]string{"10-aws.conflist": `{"cniVersion":"0.4.0","name":"x"}`}, "no list of plugins"},
-		"more than one document": {map[string]string{"10-aws.conflist": awsConf + "\n}"}, "not JSON"},
-		"the first is another's": {map[string]string{"05-other.conflist": other, "10-aws.conflist": awsConf}, "no aws-cni plugin"},
+		"no configuration yet":     {nil, "no CNI configuration yet"},
+		"another CNI's chain":      {map[string]string{"10-other.conflist": other}, "no aws-cni plugin"},
+		"half written":             {map[string]string{"10-aws.conflist": awsConf[:len(awsConf)/2]}, "not JSON"},
+		"nothing in it":            {map[string]string{"10-aws.conflist": ""}, "not JSON"},
+		"not a chain at all":       {map[string]string{"10-aws.conflist": `["aws-cni"]`}, "not a JSON object"},
+		"a single plugin":          {map[string]string{"10-aws.conf": `{"cniVersion":"0.4.0","type":"aws-cni"}`}, "single plugin"},
+		"no chain in the file":     {map[string]string{"10-aws.conflist": `{"cniVersion":"0.4.0","name":"x"}`}, "no aws-cni plugin"},
+		"plugins that are no list": {map[string]string{"10-aws.conflist": `{"cniVersion":"0.4.0","name":"x","plugins":{}}`}, "its plugins are no list"},
+		"more than one document":   {map[string]string{"10-aws.conflist": awsConf + "\n}"}, "not JSON"},
+		"the first is another's":   {map[string]string{"05-other.conflist": other, "10-aws.conflist": awsConf}, "no aws-cni plugin"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := newNode(t)
@@ -1129,6 +1130,26 @@ func TestALinkIsNoBinary(t *testing.T) {
 	if n.read(binary) != n.read(n.plugin) {
 		t.Error("another file took the binary's place and stays")
 	}
+	// And so is the same file with other bytes of the same number, its time put back.
+	now, err = os.Lstat(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(binary, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Repeat("y", int(now.Size()))); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := os.Chtimes(binary, now.ModTime(), now.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	i.Ensure()
+	if n.read(binary) != n.read(n.plugin) {
+		t.Error("the binary was written over and stays that way")
+	}
 }
 
 // A network can take a plugin from a file of its own beside the chain. One that has this
@@ -1391,26 +1412,29 @@ func TestAConfigurationKeepsWhatItIs(t *testing.T) {
 	}
 }
 
-// What a process that stopped in the middle of a replacement left behind goes when the
-// next one starts. Not what is new: that may be on its way into place.
+// What a process that stopped in the middle of a replacement left behind goes once nobody
+// has touched it for a while, at whichever look that is. Not what is new: that may be on
+// its way into place. And the time that counts is not one anybody can set: a file that
+// was taken out of a configuration's place a moment ago may be years old by its own.
 func TestLeftoversAreSwept(t *testing.T) {
+	staleAfter = 400 * time.Millisecond
+	defer func() { staleAfter = time.Minute }()
 	n := newNode(t)
 	n.write(n.file("10-aws.conflist"), awsConf)
 	old := filepath.Join(n.conf, ".10-aws.conflist.123"+stagedSuffix)
-	fresh := filepath.Join(n.bin, ".fqdn-egress.456"+stagedSuffix)
 	other := filepath.Join(n.conf, ".something-else")
-	for _, path := range []string{old, fresh, other} {
+	for _, path := range []string{old, other} {
 		n.write(path, "x")
 	}
+	time.Sleep(500 * time.Millisecond)
+	fresh := filepath.Join(n.bin, ".fqdn-egress.456"+stagedSuffix)
+	n.write(fresh, "x")
 	long := time.Now().Add(-time.Hour)
-	for _, path := range []string{old, other} {
-		if err := os.Chtimes(path, long, long); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Chtimes(fresh, long, long); err != nil {
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	n.installer(nil).Run(ctx)
+	i := n.installer(nil)
+	i.Ensure()
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
 		t.Errorf("an old leftover stays: %v", err)
 	}
@@ -1418,6 +1442,15 @@ func TestLeftoversAreSwept(t *testing.T) {
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("%s went: %v", filepath.Base(path), err)
 		}
+	}
+	// What was too new at one look goes at a later one.
+	time.Sleep(500 * time.Millisecond)
+	i.Ensure()
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Errorf("a leftover that has grown old stays: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("a file that is nobody's leftover went: %v", err)
 	}
 }
 
@@ -1687,8 +1720,35 @@ func TestRemoveLooksAtANetworksOwnPlugins(t *testing.T) {
 		// The chain says that its plugins are all there is: the runtime does not look.
 		"a chain that is all there is": {func(t *testing.T, n *node) {
 			file("aws-cni", "90-names.conf", `{"type": "fqdn-egress"}`)(t, n)
-			n.write(n.file("10-aws.conflist"), strings.Replace(n.read(n.file("10-aws.conflist")), `"disableCheck": true,`, `"disableCheck": true, "loadOnlyInlinedPlugins": true,`, 1))
+			n.write(n.file("10-aws.conflist"), says(n.read(n.file("10-aws.conflist")), `"loadOnlyInlinedPlugins": "TRUE"`))
 		}, false},
+		// It says so the way the runtime reads it, and no other.
+		"a chain that says it is not all": {func(t *testing.T, n *node) {
+			file("aws-cni", "90-names.conf", `{"type": "fqdn-egress"}`)(t, n)
+			n.write(n.file("10-aws.conflist"), says(n.read(n.file("10-aws.conflist")), `"loadOnlyInlinedPlugins": "false"`))
+		}, true},
+		"a chain that says it under a name the runtime does not read": {func(t *testing.T, n *node) {
+			file("aws-cni", "90-names.conf", `{"type": "fqdn-egress"}`)(t, n)
+			n.write(n.file("10-aws.conflist"), says(n.read(n.file("10-aws.conflist")), `"LoadOnlyInlinedPlugins": true`))
+		}, true},
+		// Directories are none of the files the runtime reads, whatever they are called.
+		"a directory called like a plugin's file": {func(t *testing.T, n *node) {
+			if err := os.MkdirAll(filepath.Join(n.conf, "aws-cni", "archive.conf"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		"a directory called like a chain": {func(t *testing.T, n *node) {
+			file("archive.conflist", "10-aws.conflist", `{"plugins": [`)(t, n)
+		}, false},
+		// A network whose plugins are all in files of their own, none of them this one.
+		"another chain without plugins of its own": {func(t *testing.T, n *node) {
+			n.write(n.file("20-other.conflist"), `{"cniVersion": "1.0.0", "name": "other"}`)
+			file("other", "10-some.conf", `{"type": "some-cni"}`)(t, n)
+		}, false},
+		"another chain whose network has the plugin in a file": {func(t *testing.T, n *node) {
+			n.write(n.file("20-other.conflist"), `{"cniVersion": "1.0.0", "name": "other"}`)
+			file("other", "10-names.conf", `{"type": "fqdn-egress"}`)(t, n)
+		}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := newNode(t)
@@ -1708,6 +1768,119 @@ func TestRemoveLooksAtANetworksOwnPlugins(t *testing.T) {
 				t.Errorf("the binary is still there: %v", there)
 			}
 		})
+	}
+}
+
+// Two looks at a configuration that differ are both shown, where each is a whole text: each
+// was there for a runtime to read, though one of them is gone by the next look.
+func TestBothLooksAreShown(t *testing.T) {
+	n := newNode(t)
+	file := n.file("10-aws.conflist")
+	n.write(file, awsConf)
+	looks := 0
+	betweenLooks = func() {
+		if looks++; looks == 1 {
+			n.write(file, mtu("1500"))
+		}
+	}
+	t.Cleanup(func() { betweenLooks = func() {} })
+	var shown []string
+	conf, _, err := whole(file, func(c []byte) {
+		shown = append(shown, string(c))
+		// Gone again before anybody looks once more.
+		if len(shown) == 1 {
+			n.write(file, awsConf)
+		}
+	})
+	if err != nil || string(conf) != awsConf {
+		t.Fatalf("error %v, and what it holds in the end is\n%s", err, conf)
+	}
+	if len(shown) != 2 || shown[0] != awsConf || shown[1] != mtu("1500") {
+		t.Errorf("%d texts were shown, want the one that was there first and the one that was there for a moment", len(shown))
+	}
+}
+
+// What a chain's network had in files of its own counts for a text that was there for a
+// moment as it does for the one that stays.
+func TestUnchainSeesWhatANetworkHadInFiles(t *testing.T) {
+	n := newNode(t)
+	file := n.file("10-aws.conflist")
+	n.write(file, awsConf)
+	dir := filepath.Join(n.conf, "aws-cni")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n.write(filepath.Join(dir, "90-names.conf"), `{"type": "fqdn-egress"}`)
+	another := strings.Replace(awsConf, `"name": "aws-cni",`, `"name": "another",`, 1)
+	looks := 0
+	betweenLooks = func() {
+		if looks++; looks == 1 {
+			n.write(file, another)
+		}
+	}
+	t.Cleanup(func() { betweenLooks = func() {} })
+	seen, taken, err := unchain(n.conf)
+	if err != nil || len(taken) != 0 {
+		t.Fatalf("taken %q, error %v", taken, err)
+	}
+	if len(seen) != 1 || seen[0] != file {
+		t.Errorf("seen in %q, want the chain whose network had the plugin in a file a moment ago", seen)
+	}
+	if n.read(file) != another {
+		t.Error("the chain was changed")
+	}
+}
+
+// says is a chain with one more thing said at its top.
+func says(conf, what string) string {
+	return strings.Replace(conf, `"disableCheck": true,`, `"disableCheck": true, `+what+`,`, 1)
+}
+
+// An entry that is there at the second of two looks and gone again at the next was there
+// for a runtime to read, too.
+func TestRemoveSeesAnEntryThatWasThereBetweenTwoLooks(t *testing.T) {
+	n := newNode(t)
+	file, binary := n.file("10-aws.conflist"), filepath.Join(n.bin, Type)
+	n.write(file, awsConf)
+	i := n.installer(nil)
+	i.Ensure()
+	with := n.read(file)
+	var (
+		armed atomic.Bool
+		looks atomic.Int32
+	)
+	betweenLooks = func() {
+		if !armed.Load() {
+			return
+		}
+		words := map[int32]string{1: with, 2: awsConf}[looks.Add(1)]
+		if words == "" {
+			return
+		}
+		if err := os.WriteFile(file, []byte(words), 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { betweenLooks = func() {} })
+	done := make(chan error, 1)
+	go func() { _, err := Remove(context.Background(), n.bin, n.conf, "", 2*time.Second); done <- err }()
+	for deadline := time.Now().Add(10 * time.Second); strings.Contains(n.read(file), `"fqdn-egress"`); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the entry stays")
+		}
+	}
+	armed.Store(true)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "came back") {
+		t.Errorf("error %v", err)
+	}
+	if looks.Load() < 2 {
+		t.Fatalf("the chain was written %d times between looks, want twice", looks.Load())
+	}
+	if n.read(file) != awsConf {
+		t.Errorf("the chain is not what was written last:\n%s", n.read(file))
+	}
+	if _, err := os.Stat(binary); err != nil {
+		t.Errorf("the binary went: %v", err)
 	}
 }
 

@@ -189,9 +189,11 @@ name**. It does not look at TLS or HTTP.
 - The agent finds a pod's interface the way the AWS VPC CNI makes it: by its name
   (`vethPrefix` and a hash of the pod's namespace and name, known before the pod has an
   address) and, once the pod has an address, by the host's route to that address in the
-  main routing table, which has to lead over the same interface. A pod whose interface is
-  made any other way is not covered: pods with their own security group (branch network
-  interfaces) are such pods.
+  main routing table, which has to lead over the same interface (with the CNI plugin,
+  also by what the plugin said and the maps recorded while the API is behind: see
+  [Pods that start](#pods-that-start)). A pod whose interface is made any other way is
+  not covered: pods with their own security group (branch network interfaces) are such
+  pods.
 
 Tested on Amazon EKS 1.37 with Bottlerocket nodes (kernel 6.18), the VPC CNI's network
 policy agent 1.5 in strict mode and a default-deny NetworkPolicy in every namespace. Not
@@ -295,20 +297,26 @@ waited for an agent to be there is not in it).
   configuration at once and nothing says whose words are the later: the first writer's
   file is in place, the other is put aside beside it as `<name>.<n>.fqdn-egress-kept`,
   which nothing reads or overwrites, and the agent says so and goes by the one in place
-  at its next look. What the agent cannot tell from no write at all: a write that begins
-  in the very instant of an exchange, by a writer that has found the file and not yet
-  emptied it, and a rewrite of the same words within one tick of the kernel's clock for
-  files. The VPC CNI writes its file once each time it starts, and its next start puts
-  either right. The directory's file system has to be able to exchange two files
-  (`renameat2` with `RENAME_EXCHANGE`); where it cannot, the agent says so and is not
-  ready. A configuration that is a link is left alone, whatever the link leads to, and
-  the agent is not ready and says so: what a link leads to on the host is not what it
-  leads to in the agent's container.
+  at its next look. A file that cannot be put back in its place is put aside the same
+  way. What the agent cannot tell from no write at all: a write that begins in the very
+  instant of an exchange, by a writer that has found the file and not yet emptied it; a
+  writer that has had the file open since before somebody else wrote it, and writes on
+  once the agent has looked; and a rewrite of the same words within one tick of the
+  kernel's clock for files. The VPC CNI writes its file once each time it starts, in one
+  go, and its next start puts any of that right. An agent that is killed between the two
+  exchanges leaves the file it took out under a staging name, which a later look sweeps
+  once nothing has touched it for a minute: had the VPC CNI written it in just that
+  instant, its words wait for its next start. The directory's file system has to be able
+  to exchange two files (`renameat2` with `RENAME_EXCHANGE`); where it cannot, the agent
+  says so and is not ready. A configuration that is a link is left alone, whatever the
+  link leads to, and the agent is not ready and says so: what a link leads to on the host
+  is not what it leads to in the agent's container.
 - **A sandbox that is made again** for a pod (its node restarted, its sandbox died) has a
   new address before the API shows it. The plugin passes on the address the VPC CNI gave,
   and for that one question the agent takes the interface for the pod's by it. Once the
-  programs are on, the maps on the node record whose interface it is, and while the
-  programs are on it the agent goes by that record until the API has caught up: also the
+  programs are on, the maps on the node record whose interface it is. Wherever the
+  address the API shows is not the one the host reaches over the pod's interface, the
+  agent goes by that record for as long as the programs are on the interface: also the
   next agent, so a pod that was vouched for keeps its programs across an agent's restart.
 - **It follows the VPC CNI's plugin and no other.** The entry goes into the configuration
   the runtime uses (the first by name), and only if that is a chain with `aws-cni` in it.
@@ -316,9 +324,9 @@ waited for an agent to be there is not in it).
   own file, the entry goes there and stays until an agent takes it out: what is said here
   about an entry that goes when the VPC CNI next starts holds for the VPC CNI's own file.
   An entry that names its plugin under more than one spelling of `type` could be anything
-  to the runtime: a chain with one gets no entry and loses none. Nor does a chain whose
-  network takes this plugin from a file of its own already (`<confDir>/<network>/*.conf`,
-  which newer runtimes add to the chain).
+  to the runtime: a chain with one gets no entry and loses none. A chain whose network
+  takes this plugin from a file of its own already (`<confDir>/<network>/*.conf`, which
+  newer runtimes add to the chain) gets no second.
 - **The agent needs no more privileges for it**, but it does write to the host: the three
   directories are mounted from the host (`cni.binDir`, `cni.confDir`, `cni.runDir`), and
   whoever can change the agent's pod can change what runs as a CNI plugin on every node.
@@ -404,7 +412,8 @@ of pods covered and of pods that should be and are not, reconcile results, how l
 policies have been unreadable, the time from a pod's interface appearing to the
 programs being on it, and with the CNI plugin whether it was in the node's CNI
 configuration when the agent last looked, what the agent answered it, how long the agent
-took over each question and how many pods started without the agent's word.
+took over each question and how many notes it read about pods that started without its
+word.
 
 An agent's pod is ready from the first time it has gone over every pod of its node and
 swept the maps with nothing failing, so a rollout stops at a node where rules or programs

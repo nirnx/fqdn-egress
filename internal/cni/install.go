@@ -18,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/containernetworking/cni/libcni"
 )
 
 // The plugin of the AWS VPC CNI. This plugin only ever follows it: what it waits for are
@@ -65,16 +67,26 @@ type Installer struct {
 type stamp struct {
 	dev, ino uint64
 	size     int64
-	time     time.Time
+	written  time.Time
+	changed  time.Time
 	mode     fs.FileMode
 }
 
 func stampOf(info fs.FileInfo) stamp {
-	s := stamp{size: info.Size(), time: info.ModTime(), mode: info.Mode()}
+	s := stamp{size: info.Size(), written: info.ModTime(), changed: changedAt(info), mode: info.Mode()}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		s.dev, s.ino = uint64(st.Dev), uint64(st.Ino)
 	}
 	return s
+}
+
+// changedAt is when a file was last changed in any way: written, renamed, given another
+// mode or owner. Unlike the time it was written, nobody can set it.
+func changedAt(info fs.FileInfo) time.Time {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+	}
+	return info.ModTime()
 }
 
 // Installed reports whether the plugin was in the node's CNI configuration when the
@@ -257,7 +269,7 @@ func (i *Installer) ensureBinary() error {
 		defer src.Close()
 		// Renamed into place: a plugin that is running goes on with the file it started
 		// from, and no start finds half a binary.
-		tmp, made, err := stage(dst, src, 0o755, nil)
+		tmp, _, err := stage(dst, src, 0o755, nil)
 		if err != nil {
 			return err
 		}
@@ -265,16 +277,25 @@ func (i *Installer) ensureBinary() error {
 			os.Remove(tmp)
 			return err
 		}
-		info = made
 		i.Log.Info("installed the CNI plugin's binary", "path", dst)
+		// What bears the name now is looked at like anything that is found there.
+		placed, err := binaryAt(i.Plugin, dst)
+		if err != nil {
+			return err
+		}
+		if placed == nil {
+			return errors.New("what is under the plugin's name is not the binary that was just put there: something else writes it")
+		}
+		info = placed
 	}
 	// On disk under its name before a chain names it, and that each time it is not known
 	// to be: after a power cut the chain must not be the one of the two that is left.
 	if err := syncDir(i.BinDir); err != nil {
 		return err
 	}
-	// What is remembered is the file that was looked at or written, not whatever bears the
-	// name by now: a file that took its place meanwhile is another one at the next look.
+	// What is remembered is the file that was looked at, not whatever bears the name by
+	// now: a file that took its place meanwhile, or the same file changed in any way, is
+	// another one at the next look.
 	i.binary = stampOf(info)
 	return nil
 }
@@ -295,7 +316,9 @@ func binaryAt(plugin, dst string) (fs.FileInfo, error) {
 		return nil, err
 	}
 	f, err := os.OpenFile(dst, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+	// Nothing, a link, or a file the agent may not read (it has no right to read what its
+	// mode does not let it): none of them is the plugin, and each can be replaced.
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, os.ErrPermission) {
 		return nil, nil
 	}
 	if err != nil {
@@ -375,8 +398,12 @@ func stage(path string, content io.Reader, mode fs.FileMode, like fs.FileInfo) (
 	return tmp.Name(), made, nil
 }
 
+// staleAfter is how long a staged file has to have been left alone before it is swept.
+var staleAfter = time.Minute
+
 // sweepStaged removes what a process that stopped in the middle of a replacement left in
-// a directory. Not what is a minute old or less: that may be another's, on its way.
+// a directory. Not what was touched in any way in the last minute: that may be on its way
+// into place, or a file that was taken out of a configuration's place a moment ago.
 func sweepStaged(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -386,7 +413,7 @@ func sweepStaged(dir string) {
 		if !strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(e.Name(), stagedSuffix) {
 			continue
 		}
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Minute {
+		if info, err := e.Info(); err == nil && time.Since(changedAt(info)) > staleAfter {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
@@ -612,13 +639,7 @@ func keep(tmp, file, why string) error {
 			break
 		}
 	}
-	return fmt.Errorf("%s: what was in its place and is not now could not be put aside, and is in %s until an agent that starts later sweeps it", why, tmp)
-}
-
-// holds reports whether a file holds exactly these bytes.
-func holds(path string, want []byte) bool {
-	got, _, err := readConf(path)
-	return err == nil && bytes.Equal(got, want)
+	return fmt.Errorf("%s: what was in its place and is not now could not be put aside, and is in %s until the agent sweeps that name, a minute after it was last touched", why, tmp)
 }
 
 // whole returns what a configuration holds once it is all there. Its owner empties the
@@ -628,8 +649,9 @@ func holds(path string, want []byte) bool {
 // what the installer was waiting for. It is read twice, since a read that fell across a
 // write can hold the beginning of one text and the end of another, and will hardly do so
 // twice the same way; what is put in place of such a read is taken back out by the check
-// after the exchange. A whole text that was another at the second look is shown to
-// glimpse. A file that stays half written is left for the next look.
+// after the exchange. Two reads that differ are both shown to glimpse where they are whole
+// texts: each was there to be read. A file that stays half written is left for the next
+// look.
 func whole(path string, glimpse func([]byte)) ([]byte, fs.FileInfo, error) {
 	deadline := time.Now().Add(settlePatience)
 	for {
@@ -639,10 +661,14 @@ func whole(path string, glimpse func([]byte)) ([]byte, fs.FileInfo, error) {
 		}
 		if json.Valid(conf) {
 			betweenLooks()
-			if holds(path, conf) {
+			again, _, err := readConf(path)
+			if err == nil && bytes.Equal(again, conf) {
 				return conf, info, nil
 			}
 			glimpse(conf)
+			if err == nil && json.Valid(again) {
+				glimpse(again)
+			}
 		}
 		if time.Now().After(deadline) {
 			return nil, nil, errors.New("it is not JSON: half written, or not a configuration at all")
@@ -659,9 +685,14 @@ func parse(conf []byte) (map[string]any, []any, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return nil, nil, fmt.Errorf("it is not a JSON object: %w", err)
 	}
-	plugins, ok := doc["plugins"].([]any)
+	// A network can have all its plugins in files of their own, and none here.
+	listed, has := doc["plugins"]
+	if !has {
+		return doc, nil, nil
+	}
+	plugins, ok := listed.([]any)
 	if !ok {
-		return nil, nil, errors.New("it has no list of plugins")
+		return nil, nil, errors.New("its plugins are no list")
 	}
 	return doc, plugins, nil
 }
@@ -752,65 +783,67 @@ func withoutPlugin(conf []byte) ([]byte, bool, error) {
 	return out, true, err
 }
 
-// unchain takes the plugin's entry out of every chain of a directory that holds it, and
-// returns the files it was seen in, at any look and whoever took it out of them in the
-// end: its owner may have, in the same instant. A chain that cannot be read may hold it,
-// and so may the files a chain's network takes plugins from besides: those are errors.
-func unchain(confDir string) ([]string, error) {
+// unchain takes the plugin's entry out of every chain of a directory that holds it. It
+// returns the files the plugin may have been named in at any look (seen), whoever took
+// the entry out in the end, since its owner may have in the same instant, and those it
+// took the entry out of itself (taken). A chain that cannot be read may hold it, and so
+// may the files a chain's network takes plugins from besides: those are errors.
+func unchain(confDir string) (seen, taken []string, err error) {
 	entries, err := os.ReadDir(confDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, nil, err
 	}
-	var from []string
 	for _, e := range entries {
-		// Only a chain can hold it.
-		if filepath.Ext(e.Name()) != ".conflist" {
+		// Only a chain can hold it, and a directory is none, whatever it is called.
+		if e.IsDir() || filepath.Ext(e.Name()) != ".conflist" {
 			continue
 		}
 		path := filepath.Join(confDir, e.Name())
 		var (
-			seen bool
+			saw  bool
 			last []byte
 		)
-		_, err := rewrite(path, func(conf []byte) ([]byte, bool, error) {
+		took, err := rewrite(path, func(conf []byte) ([]byte, bool, error) {
 			out, changed, err := withoutPlugin(conf)
-			// One that cannot be told may have held it.
-			seen = seen || changed || err != nil
+			// What cannot be told may have held it, and so may the files that the network
+			// of this very text takes plugins from.
+			named, doubt := beside(path, conf)
+			saw = saw || changed || err != nil || named != "" || doubt != nil
 			last = conf
 			return out, changed, err
 		})
-		if seen {
-			from = append(from, path)
+		if saw {
+			seen = append(seen, path)
+		}
+		if took {
+			taken = append(taken, path)
 		}
 		// Gone since the directory was listed.
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return from, fmt.Errorf("%s: %w", path, err)
+			return seen, taken, fmt.Errorf("%s: %w", path, err)
 		}
 		if named, err := beside(path, last); err != nil {
-			return from, fmt.Errorf("%s: %w", path, err)
+			return seen, taken, fmt.Errorf("%s: %w", path, err)
 		} else if named != "" {
-			return from, fmt.Errorf("%s: its network takes the plugin from %s, a file the agent does not write", path, named)
+			return seen, taken, fmt.Errorf("%s: its network takes the plugin from %s, a file the agent does not write", path, named)
 		}
 	}
-	return from, nil
+	return seen, taken, nil
 }
 
 // beside returns a file that names the plugin among those the runtime adds to a chain from
 // outside it: the *.conf files in a directory of the network's name beside the chain,
 // each a plugin's configuration by itself, unless the chain says that it is all there is.
-// The agent puts nothing there and takes nothing out. What cannot be read there, or is
-// reached through a link, may name the plugin: that is an error.
+// The runtime's own reader says what the network is called and whether that is so; what
+// that reader does not take, the runtime loads nothing for. The agent puts nothing into
+// such a directory and takes nothing out. What cannot be read there, or is reached through
+// a link, may name the plugin: that is an error.
 func beside(chain string, conf []byte) (string, error) {
-	var network struct {
-		Name string `json:"name"`
-		Only bool   `json:"loadOnlyInlinedPlugins"`
-	}
-	if err := json.Unmarshal(conf, &network); err != nil || network.Name == "" || network.Only {
-		// Nothing the runtime would load from, or no telling: the chain itself is judged
-		// by whoever reads its plugins.
+	network, err := libcni.NetworkConfFromBytes(conf)
+	if err != nil || network.LoadOnlyInlinedPlugins {
 		return "", nil
 	}
 	dir := filepath.Join(filepath.Dir(chain), network.Name)
@@ -829,7 +862,8 @@ func beside(chain string, conf []byte) (string, error) {
 		return "", err
 	}
 	for _, e := range entries {
-		if filepath.Ext(e.Name()) != ".conf" {
+		// As the runtime: files of that ending, and no directories.
+		if e.IsDir() || filepath.Ext(e.Name()) != ".conf" {
 			continue
 		}
 		file := filepath.Join(dir, e.Name())
@@ -864,13 +898,14 @@ func beside(chain string, conf []byte) (string, error) {
 func Remove(ctx context.Context, binDir, confDir, runDir string, grace time.Duration) (removed []string, err error) {
 	sweepStaged(confDir)
 	sweepStaged(binDir)
-	from, err := unchain(confDir)
-	for _, file := range from {
+	_, taken, err := unchain(confDir)
+	for _, file := range taken {
 		removed = append(removed, "the entry in "+file)
 	}
 	if err != nil {
 		return removed, fmt.Errorf("the plugin's binary stays while a chain may name it: %w", err)
 	}
+	var paths []string
 	binary := filepath.Join(binDir, Type)
 	if _, err := os.Lstat(binary); err == nil {
 		select {
@@ -879,14 +914,14 @@ func Remove(ctx context.Context, binDir, confDir, runDir string, grace time.Dura
 		case <-time.After(grace):
 		}
 		// What took the entry out may not be the only one that writes there.
-		again, err := unchain(confDir)
-		for _, file := range again {
+		seen, taken, err := unchain(confDir)
+		for _, file := range taken {
 			removed = append(removed, "the entry in "+file+", which was there again")
 		}
 		if err != nil {
 			return removed, fmt.Errorf("the plugin's binary stays while a chain may name it: %w", err)
 		}
-		if len(again) > 0 {
+		if len(seen) > 0 {
 			return removed, errors.New("the plugin's binary stays: its entry came back while its chains were waited out")
 		}
 		if ctx.Err() != nil {
@@ -899,11 +934,13 @@ func Remove(ctx context.Context, binDir, confDir, runDir string, grace time.Dura
 		if err := syncDir(confDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return removed, fmt.Errorf("the plugin's binary stays: %w", err)
 		}
+		paths = append(paths, binary)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return removed, err
 	}
+	// A binary that was not there when this began is not waited for and not taken: whoever
+	// put it there since may have a chain that names it.
 	var errs []error
-	paths := []string{binary}
 	if runDir != "" {
 		for _, name := range []string{SocketFile, AliveFile, MissedFile} {
 			paths = append(paths, filepath.Join(runDir, name))

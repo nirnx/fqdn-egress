@@ -80,7 +80,7 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 	})
 	m.cniMissed = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "fqdn_egress_cni_unanswered_total",
-		Help: "Pods the CNI plugin let start without the agent's word, because the agent did not answer in time or could not say.",
+		Help: "Notes the agent read that the CNI plugin left about pods it let start without the agent's word, because the agent did not answer in time or could not say.",
 	})
 	for _, result := range []cni.Result{cni.Covered, cni.Nothing, cni.Unknown} {
 		m.cniRequests.WithLabelValues(string(result)).Add(0)

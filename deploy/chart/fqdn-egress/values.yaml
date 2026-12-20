@@ -50,7 +50,7 @@ stalePoliciesAfter: 0s
 # or when the agent says no policy selects the pod. The runtime starts no container before
 # that, so a pod the agent vouches for in time (see timeout) never reads a DNS answer the
 # programs did not see, also while the agent is being restarted or upgraded: the pod waits
-# for the next one.
+# for the next one. (An upgrade that replaces the maps is the exception the README names.)
 #
 # Without it the agent puts the programs on when it sees the interface appear, a moment
 # later; a pod that is quicker, or that starts while no agent runs, is refused what only a
@@ -113,7 +113,8 @@ extraArgs: []
 # plugin off the node if it is there, the programs off all interfaces, and deletes the
 # maps. Set it, upgrade, wait for the rollout to finish (a pod is ready when its node is
 # clean), then uninstall the chart; an uninstall alone leaves the programs in place until
-# the nodes are replaced, and the plugin's entry until the VPC CNI next starts there.
+# the nodes are replaced, and the plugin's entry until the VPC CNI next starts there and
+# writes its file anew (for good in a chain that is not the VPC CNI's own).
 cleanup: false
 
 resources:
