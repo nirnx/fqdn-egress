@@ -116,6 +116,13 @@ type runner struct {
 	// the node's pods. bell rings for whoever waits to hear of a pod or an interface.
 	begun atomic.Bool
 	bell  bell
+	// turn is held for one reconcile of a pod, from reading the pod to the last note about
+	// it, and for one sweep, from listing the pods to the end. Two things reconcile: the
+	// worker, and the answer to the CNI plugin. Whichever reads the pod reads it as the
+	// API has it by then, so the one that comes later never goes by an older pod than the
+	// one before it, and a sweep never takes away what was put on a pod it had not
+	// listed yet.
+	turn sync.Mutex
 
 	// The startup taint. watching: the watch on the host's interfaces is in place, so the
 	// interface of a pod that lands on the node now is seen. working: the worker has a pod
@@ -139,6 +146,9 @@ type runner struct {
 	// one event's change, or all of them at once. A whole replacement that read the
 	// informer's store before an event and wrote after it would undo the event.
 	polMu sync.Mutex
+	// coverPause, if set, is the time between two looks of an answer to the CNI plugin
+	// that nothing woke. Tests set it, to see what does the waking.
+	coverPause time.Duration
 
 	// The watch on the policies: when it began to fail, when it last did, what it had
 	// read by then, and whether the policies were set aside for it.
@@ -612,11 +622,15 @@ func (r *runner) work() {
 }
 
 // reconcile brings a pod to what the API and the policies say now, and returns the pod it
-// went by (nil: gone) with what Agent.Reconcile said. The worker calls it, and the answer
-// to the CNI plugin does, for a pod whose start waits: the agent's own lock keeps the two
-// apart, and whichever read the older pod is followed by the other, because every change
-// of a pod is queued.
+// went by (nil: gone) with what Agent.Reconcile said.
 func (r *runner) reconcile(key string) (pod *corev1.Pod, waiting bool, err error) {
+	r.turn.Lock()
+	defer r.turn.Unlock()
+	return r.reconcileInTurn(key)
+}
+
+// reconcileInTurn is reconcile for a caller that holds turn.
+func (r *runner) reconcileInTurn(key string) (pod *corev1.Pod, waiting bool, err error) {
 	if obj, exists, _ := r.pods.GetStore().GetByKey(key); exists {
 		pod, _ = obj.(*corev1.Pod)
 	}
@@ -666,6 +680,8 @@ func (r *runner) reconcile(key string) (pod *corev1.Pod, waiting bool, err error
 }
 
 func (r *runner) sweep() {
+	r.turn.Lock()
+	defer r.turn.Unlock()
 	known := map[string]bool{}
 	for _, key := range r.pods.GetStore().ListKeys() {
 		known[key] = true

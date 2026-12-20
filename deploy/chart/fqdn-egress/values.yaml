@@ -56,8 +56,15 @@ stalePoliciesAfter: 0s
 # name allows until its next DNS lookup after that.
 cni:
   enabled: false
+  # To turn the plugin off again on nodes that have it: enabled false and remove true, for
+  # one rollout. The agent then takes the plugin off its node when it starts, for which it
+  # still mounts the directories. Without that the entry stays in the nodes' CNI
+  # configuration until the VPC CNI next starts there, asking for an agent that no longer
+  # answers: with failurePolicy Fail, no pod starts on such a node. Back to false after.
+  remove: false
   # The host's directories of CNI plugins and of CNI configurations, and a directory the
-  # agent and the plugin share. The agent mounts all three and writes to them.
+  # agent and the plugin share. The agent mounts the first, the directory above the second
+  # (so that it sees the second being made or replaced) and the third, and writes to them.
   binDir: /opt/cni/bin
   confDir: /etc/cni/net.d
   runDir: /run/fqdn-egress

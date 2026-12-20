@@ -43,7 +43,10 @@ type Request struct {
 	// Interface is the host's end of the pod's veth pair, as the plugin before this one
 	// reported it. Empty when it reported none.
 	Interface string `json:"interface,omitempty"`
-	Sandbox   string `json:"sandbox,omitempty"`
+	// Address is the pod's IPv4 address, as the plugin before this one reported it. A
+	// sandbox that is made again for a pod has a new one before the API shows it.
+	Address string `json:"address,omitempty"`
+	Sandbox string `json:"sandbox,omitempty"`
 	// WaitMillis is how long the plugin still waits for the answer.
 	WaitMillis int64 `json:"waitMillis"`
 }

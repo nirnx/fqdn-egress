@@ -20,8 +20,14 @@ type Handler func(ctx context.Context, req Request) Response
 
 // Listen makes the agent's socket in dir. One agent runs on a node, so a socket that is
 // already there is an earlier agent's and is replaced.
+//
+// The sign of life goes in first: the plugin asks nobody who has shown none for long, and
+// a socket is never there without one. Beat keeps it from then on.
 func Listen(dir string) (net.Listener, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := Touch(filepath.Join(dir, AliveFile)); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(dir, SocketFile)
@@ -86,7 +92,7 @@ func Serve(ctx context.Context, ln net.Listener, h Handler, log *slog.Logger) {
 	}
 }
 
-func answer(ctx context.Context, conn net.Conn, h Handler, log *slog.Logger) {
+func answer(running context.Context, conn net.Conn, h Handler, log *slog.Logger) {
 	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	in := bufio.NewReader(io.LimitReader(conn, maxMessage))
 	line, err := in.ReadBytes('\n')
@@ -105,7 +111,7 @@ func answer(ctx context.Context, conn net.Conn, h Handler, log *slog.Logger) {
 	if wait > 2*margin {
 		wait -= margin
 	}
-	ctx, cancel := context.WithTimeout(ctx, max(wait, 0))
+	ctx, cancel := context.WithTimeout(running, max(wait, 0))
 	defer cancel()
 	// A plugin sends nothing more: its connection can be read only when it is gone, and
 	// then nobody waits for the answer.
@@ -121,6 +127,11 @@ func answer(ctx context.Context, conn net.Conn, h Handler, log *slog.Logger) {
 		resp = Response{Result: Unknown, Message: "the question names no pod"}
 	} else {
 		resp = h(ctx, req)
+	}
+	// An agent that is stopping says nothing: what it could not finish, the next agent
+	// may. The plugin finds the connection closed and asks again, for as long as it waits.
+	if running.Err() != nil {
+		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(readTimeout))
 	if err := json.NewEncoder(conn).Encode(resp); err != nil {
@@ -205,17 +216,35 @@ func Note(path string, m Missed) error {
 	return f.Close()
 }
 
-// Drain returns the notes the plugin left and removes them.
+// settle is how long a plugin that had the notes open when they were taken away has to
+// finish its line. It writes one line and closes.
+var settle = 50 * time.Millisecond
+
+// Drain returns the notes the plugin left and removes them: those an earlier Drain took
+// and did not get to read, then the ones since.
 func Drain(path string) ([]Missed, error) {
 	taken := path + ".read"
-	if err := os.Rename(path, taken); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
+	notes, err := readNotes(taken)
+	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(taken)
-	f, err := os.Open(taken)
+	if err := os.Rename(path, taken); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return notes, nil
+		}
+		return notes, err
+	}
+	time.Sleep(settle)
+	more, err := readNotes(taken)
+	return append(notes, more...), err
+}
+
+// readNotes reads a file of notes and removes it. No file is no notes.
+func readNotes(path string) ([]Missed, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -228,5 +257,8 @@ func Drain(path string) ([]Missed, error) {
 			notes = append(notes, m)
 		}
 	}
-	return notes, lines.Err()
+	if err := lines.Err(); err != nil {
+		return notes, err
+	}
+	return notes, os.Remove(path)
 }

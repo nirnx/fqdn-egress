@@ -92,20 +92,28 @@ func podOf(args string) pod {
 	return p
 }
 
-// hostEnd is the host's end of the pod's interface, as the plugins before this one
-// reported it: the first interface that is in no sandbox. The VPC CNI also lists one that
-// does not exist, to keep a number in; it is named dummy.
-func hostEnd(prev types.Result) string {
+// made is what the plugins before this one reported of the pod's network: the host's end
+// of its interface, which is the first interface that is in no sandbox (the VPC CNI also
+// lists one that does not exist, to keep a number in; it is named dummy), and the pod's
+// IPv4 address.
+func made(prev types.Result) (hostEnd, address string) {
 	result, err := current.NewResultFromResult(prev)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	for _, i := range result.Interfaces {
 		if i.Sandbox == "" && !strings.HasPrefix(i.Name, "dummy") {
-			return i.Name
+			hostEnd = i.Name
+			break
 		}
 	}
-	return ""
+	for _, ip := range result.IPs {
+		if v4 := ip.Address.IP.To4(); v4 != nil {
+			address = v4.String()
+			break
+		}
+	}
+	return hostEnd, address
 }
 
 func add(args *skel.CmdArgs) error { return run(args, os.Stdout) }
@@ -123,7 +131,8 @@ func run(args *skel.CmdArgs, out io.Writer) error {
 	}
 	// Whatever calls this without naming a pod is no kubelet, and no policy selects it.
 	if p := podOf(args.Args); p.namespace != "" && p.name != "" {
-		if err := c.wait(p, hostEnd(c.PrevResult), args.ContainerID); err != nil {
+		hostEnd, address := made(c.PrevResult)
+		if err := c.wait(p, hostEnd, address, args.ContainerID); err != nil {
 			return err
 		}
 	}
@@ -135,18 +144,26 @@ func run(args *skel.CmdArgs, out io.Writer) error {
 }
 
 // wait returns nil when the pod may start.
-func (c *conf) wait(p pod, hostEnd, sandbox string) error {
+func (c *conf) wait(p pod, hostEnd, address, sandbox string) error {
 	socket := filepath.Join(c.Dir, cni.SocketFile)
+	alive := filepath.Join(c.Dir, cni.AliveFile)
 	deadline := time.Now().Add(c.timeout)
 	why := "the agent did not answer within " + c.Timeout
 	for {
+		// An agent that ran a moment ago is being replaced and will be back. One that has
+		// shown no sign of life for long is not waited for, nor asked: it may still hold
+		// its socket and never answer. Unless pods may not start without it.
+		if c.FailurePolicy == Ignore && !cni.Alive(alive, c.absentAfter) {
+			why = "no agent has shown a sign of life on this node for " + c.AbsentAfter
+			break
+		}
 		left := time.Until(deadline)
 		if left <= 0 {
 			break
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 		resp, err := cni.Ask(ctx, socket, cni.Request{
-			Namespace: p.namespace, Name: p.name, UID: p.uid, Interface: hostEnd, Sandbox: sandbox,
+			Namespace: p.namespace, Name: p.name, UID: p.uid, Interface: hostEnd, Address: address, Sandbox: sandbox,
 			WaitMillis: left.Milliseconds(),
 		})
 		cancel()
@@ -158,13 +175,8 @@ func (c *conf) wait(p pod, hostEnd, sandbox string) error {
 			why = "the agent could not say that the pod is ready: " + resp.Message
 			break
 		}
+		// No agent, or one that stopped before it had an answer: the next one is asked.
 		why = fmt.Sprintf("the agent did not answer within %s: %v", c.Timeout, err)
-		// An agent that ran a moment ago is being replaced and will be back. One that has
-		// been gone for long is not waited for, unless pods may not start without it.
-		if c.FailurePolicy == Ignore && !cni.Alive(filepath.Join(c.Dir, cni.AliveFile), c.absentAfter) {
-			why = fmt.Sprintf("no agent has run on this node for %s: %v", c.AbsentAfter, err)
-			break
-		}
 		time.Sleep(min(100*time.Millisecond, max(time.Until(deadline), 0)))
 	}
 	if c.FailurePolicy == Fail {

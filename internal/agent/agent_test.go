@@ -179,16 +179,46 @@ type wires struct {
 	links map[string]Link
 	// broken makes Find fail, as when the host's interfaces cannot be listed.
 	broken error
+	// routes are the addresses the host reaches over a pod's interface, where a test says
+	// so: as on a real host, an interface is the pod's only if the pod's address, when it
+	// has one, is routed over it.
+	routes map[string]netip.Addr
+	// asked is the address of the last Find, by pod.
+	asked map[string]netip.Addr
 }
 
-func (w *wires) Find(namespace, name string, _ netip.Addr) (Link, bool, error) {
+func (w *wires) Find(namespace, name string, ip netip.Addr) (Link, bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.broken != nil {
 		return Link{}, false, w.broken
 	}
-	l, ok := w.links[namespace+"/"+name]
+	key := namespace + "/" + name
+	if w.asked == nil {
+		w.asked = map[string]netip.Addr{}
+	}
+	w.asked[key] = ip
+	l, ok := w.links[key]
+	if routed, set := w.routes[key]; ok && set && ip.IsValid() && ip != routed {
+		return Link{}, false, nil
+	}
 	return l, ok, nil
+}
+
+// route says which address the host reaches over the pod's interface.
+func (w *wires) route(key, addr string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.routes == nil {
+		w.routes = map[string]netip.Addr{}
+	}
+	w.routes[key] = netip.MustParseAddr(addr)
+}
+
+func (w *wires) askedBy(key string) netip.Addr {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.asked[key]
 }
 
 func (w *wires) plug(key string, index int) {

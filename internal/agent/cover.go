@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -76,15 +77,27 @@ func (r *Runner) Cover(ctx context.Context, req cni.Request) cni.Response {
 	return resp
 }
 
+// What the agent waits for rings the bell. The pauses between two looks are for what does
+// not, and grow: a reconcile that fails is not tried four hundred times in the plugin's ten
+// seconds.
+const coverPause, coverPauseMax = 10 * time.Millisecond, 500 * time.Millisecond
+
 func (r *runner) cover(ctx context.Context, req cni.Request) cni.Response {
 	key := req.Namespace + "/" + req.Name
-	// What the agent waits for rings the bell. The pauses are for what does not, and grow:
-	// a reconcile that fails is not tried four hundred times in the plugin's ten seconds.
-	pause := 10 * time.Millisecond
+	resp := cni.Response{Result: cni.Unknown, Message: "the question was withdrawn"}
+	pause, longest := coverPause, coverPauseMax
+	if r.coverPause > 0 {
+		pause, longest = r.coverPause, r.coverPause
+	}
 	for {
+		// Nothing is done for a pod whose plugin has stopped waiting: its sandbox may be on
+		// its way out already.
+		if ctx.Err() != nil {
+			return resp
+		}
 		news := r.bell.wait()
-		resp, final := r.coverNow(key, req)
-		if final {
+		var final bool
+		if resp, final = r.coverNow(key, req); final {
 			return resp
 		}
 		timer := time.NewTimer(pause)
@@ -95,7 +108,7 @@ func (r *runner) cover(ctx context.Context, req cni.Request) cni.Response {
 		case <-news:
 			timer.Stop()
 		case <-timer.C:
-			pause = min(2*pause, 500*time.Millisecond)
+			pause = min(2*pause, longest)
 		}
 	}
 }
@@ -108,22 +121,45 @@ func (r *runner) coverNow(key string, req cni.Request) (resp cni.Response, final
 	if !r.begun.Load() {
 		return unknown("the agent has not read the node's pods and the policies yet"), false
 	}
+	// The policies the agent holds do not change under this look, nor are they set aside
+	// or taken up again halfway: an agent that is between two sets of them would say that
+	// none selects the pod. And no other reconcile or sweep runs between the look at the
+	// pod and the answer.
+	r.polMu.Lock()
+	defer r.polMu.Unlock()
 	r.mu.Lock()
 	dropped := r.dropped
 	r.mu.Unlock()
 	if dropped {
 		return unknown("the policies cannot be read"), false
 	}
+	r.turn.Lock()
+	defer r.turn.Unlock()
+	// A runtime that does not say which pod it means by the name could mean the next one
+	// of that name: then only a pod that is not on its way out is taken for it.
 	mine := func(pod *corev1.Pod) bool {
-		return pod != nil && (req.UID == "" || string(pod.UID) == req.UID)
+		if pod == nil {
+			return false
+		}
+		if req.UID == "" {
+			return pod.DeletionTimestamp == nil
+		}
+		return string(pod.UID) == req.UID
 	}
 	// The kubelet and the agent hear of a pod from the same API. The agent is rarely the
 	// later of the two, but nothing says it cannot be.
 	obj, _, _ := r.pods.GetStore().GetByKey(key)
-	if pod, _ := obj.(*corev1.Pod); !mine(pod) {
+	seen, _ := obj.(*corev1.Pod)
+	if !mine(seen) {
 		return unknown("the API has not shown the agent this pod yet"), false
 	}
-	pod, waiting, err := r.reconcile(key)
+	// A sandbox that is made again for a pod has a new address, which the API shows only
+	// once the sandbox is up, which it is not before this is answered. The CNI's word for
+	// the address stands in until then.
+	if addr, err := netip.ParseAddr(req.Address); err == nil {
+		r.a.Expect(key, seen.UID, addr)
+	}
+	pod, waiting, err := r.reconcileInTurn(key)
 	if !mine(pod) {
 		return unknown("the API has not shown the agent this pod yet"), false
 	}

@@ -3,11 +3,14 @@ package agent
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
@@ -31,6 +34,11 @@ func node(t *testing.T, f *fixture, change func(*RunConfig)) (*Runner, *kubefake
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); r.Wait() })
+	// What a test asks after this is asked of an agent that has read its node, unless
+	// the test keeps it from reading.
+	if cfg.Reach == nil {
+		soon(t, "the agent's first round", r.r.begun.Load)
+	}
 	return r, kube
 }
 
@@ -100,20 +108,18 @@ func TestCover(t *testing.T) {
 func TestCoverWaitsForThePod(t *testing.T) {
 	f := setup(t)
 	r, kube := node(t, f, nil)
+	// It is told of the pod, it does not come round to it: nothing is looked at again by
+	// the clock here.
+	r.r.coverPause = time.Hour
 	f.wires.plug("shop/web-2", 13)
 
-	answer := answered(r, 10*time.Second, question("web-2", "u3"))
+	answer := answered(r, 30*time.Second, question("web-2", "u3"))
 	notYet(t, 200*time.Millisecond, answer)
 	if _, err := kube.CoreV1().Pods("shop").Create(context.Background(), pod("shop", "web-2", "u3", map[string]string{"app": "web"}), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	began := time.Now()
-	if resp := within(t, 5*time.Second, answer); resp.Result != cni.Covered || resp.Names != 2 {
+	if resp := within(t, 10*time.Second, answer); resp.Result != cni.Covered || resp.Names != 2 {
 		t.Errorf("answer %+v", resp)
-	}
-	// It is told of the pod, it does not come round to it.
-	if took := time.Since(began); took > 400*time.Millisecond {
-		t.Errorf("answered %s after the API showed the pod", took)
 	}
 	f.want(13, true, 2)
 }
@@ -158,6 +164,280 @@ func TestCoverWaitsForTheInterface(t *testing.T) {
 		t.Errorf("answer %+v", resp)
 	}
 	f.want(11, true, 2)
+}
+
+// A sandbox that is made again for a pod has a new address, and the API shows the one of
+// the sandbox before until the new one is up, which it is not before the plugin has its
+// answer. The CNI's word for the address is what the interface is found by until then.
+func TestCoverGoesByTheAddressTheCNIGave(t *testing.T) {
+	f := setup(t)
+	r, kube := node(t, f, nil)
+	ctx := context.Background()
+	withAddress := func(addr string) *corev1.Pod {
+		p := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+		p.Status.PodIP = addr
+		return p
+	}
+	if _, err := kube.CoreV1().Pods("shop").Update(ctx, withAddress("10.0.0.5"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	soon(t, "the agent goes by the API's address", func() bool { return f.wires.askedBy("shop/web-1") == netip.MustParseAddr("10.0.0.5") })
+	// The new sandbox's interface, which the host reaches by the new address alone.
+	f.wires.plug("shop/web-1", 21)
+	f.wires.route("shop/web-1", "10.0.0.9")
+
+	resp := within(t, 5*time.Second, answered(r, 300*time.Millisecond, question("web-1", "u1")))
+	if resp.Result != cni.Unknown || !strings.Contains(resp.Message, "no interface") {
+		t.Errorf("going by the address of the sandbox before: %+v", resp)
+	}
+	req := question("web-1", "u1")
+	req.Address = "10.0.0.9"
+	if resp := within(t, 5*time.Second, answered(r, 5*time.Second, req)); resp.Result != cni.Covered || resp.Names != 2 {
+		t.Errorf("going by the address the CNI gave: %+v", resp)
+	}
+	f.want(21, true, 2)
+	// The agent's own rounds go by it too, for as long as the API is behind.
+	if _, waiting, err := r.r.reconcile("shop/web-1"); waiting || err != nil {
+		t.Errorf("a round after the answer: waiting %v, error %v", waiting, err)
+	}
+	f.want(21, true, 2)
+
+	// The API catches up, and its word counts again from then on.
+	if _, err := kube.CoreV1().Pods("shop").Update(ctx, withAddress("10.0.0.9"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	soon(t, "the CNI's word is put away", func() bool {
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		return len(f.a.expected) == 0
+	})
+	f.want(21, true, 2)
+
+	// An address that is none is none.
+	req.Address = "not an address"
+	if resp := within(t, 5*time.Second, answered(r, 5*time.Second, req)); resp.Result != cni.Covered {
+		t.Errorf("with an address that cannot be read: %+v", resp)
+	}
+}
+
+func TestTheCNIsAddressStandsInForTheAPIs(t *testing.T) {
+	f := setup(t)
+	at := func(addr string) *corev1.Pod {
+		p := pod("shop", "web-1", "u1", nil)
+		p.Status.PodIP = addr
+		return p
+	}
+	of := func(p *corev1.Pod) string {
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		if got := f.a.addressOf("shop/web-1", p); got.IsValid() {
+			return got.String()
+		}
+		return ""
+	}
+	kept := func() bool {
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		_, ok := f.a.expected["shop/web-1"]
+		return ok
+	}
+	if got := of(at("10.0.0.5")); got != "10.0.0.5" {
+		t.Errorf("with no word of the CNI: %q", got)
+	}
+	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	if got := of(at("10.0.0.5")); got != "10.0.0.9" || !kept() {
+		t.Errorf("with the API behind the CNI: %q", got)
+	}
+	// A pod with no address yet is found by its interface's name, as without the plugin.
+	if got := of(at("")); got != "" || !kept() {
+		t.Errorf("a pod the API shows no address for: %q", got)
+	}
+	// Another pod of the name: the word was not about it.
+	other := at("10.0.0.5")
+	other.UID = "u2"
+	if got := of(other); got != "10.0.0.5" || kept() {
+		t.Errorf("for another pod of the name: %q, the word kept: %v", got, kept())
+	}
+	// The API has caught up.
+	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	if got := of(at("10.0.0.9")); got != "10.0.0.9" || kept() {
+		t.Errorf("with the API caught up: %q, the word kept: %v", got, kept())
+	}
+	// A sandbox that never came up: its address is not gone by for ever.
+	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	f.a.mu.Lock()
+	old := f.a.expected["shop/web-1"]
+	old.at = time.Now().Add(-2 * expectFor)
+	f.a.expected["shop/web-1"] = old
+	f.a.mu.Unlock()
+	if got := of(at("10.0.0.5")); got != "10.0.0.5" || kept() {
+		t.Errorf("long after the CNI's word: %q, the word kept: %v", got, kept())
+	}
+	// A pod that is gone takes the word along.
+	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	if _, err := f.a.Reconcile("shop/web-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if kept() {
+		t.Error("the word outlives the pod")
+	}
+}
+
+// The agent's own rounds, its sweeps and the answers to the plugin work on the same pods
+// at the same time. Whatever their order, what is on a pod's interface in the end is what
+// the pod's labels of now call for: an answer does not go by a pod as it was, after a
+// round has gone by the pod as it is.
+func TestCoverTakesTurnsWithTheRounds(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	r, kube := node(t, f, nil)
+	ctx := context.Background()
+	for round := 0; round < 60; round++ {
+		selected := round%2 == 0
+		labels := map[string]string{"app": "other"}
+		if selected {
+			labels["app"] = "web"
+		}
+		stop := make(chan struct{})
+		var busy sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			busy.Add(1)
+			go func() {
+				defer busy.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					asking, cancel := context.WithTimeout(ctx, time.Second)
+					r.Cover(asking, question("web-1", "u1"))
+					cancel()
+				}
+			}()
+		}
+		busy.Add(1)
+		go func() {
+			defer busy.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					r.r.sweep()
+				}
+			}
+		}()
+		if _, err := kube.CoreV1().Pods("shop").Update(ctx, pod("shop", "web-1", "u1", labels), metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond)
+		close(stop)
+		busy.Wait()
+		soon(t, "what is on the interface is what the pod's labels call for", func() bool {
+			on, names := f.plane.has(11)
+			if selected {
+				return on && names == 2
+			}
+			return !on && names == 0
+		})
+	}
+}
+
+// One at a time: an answer to the plugin looks at a pod and puts its programs on with no
+// round and no sweep of the agent's own in between, and they with none of its.
+func TestCoverWaitsItsTurn(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	r, kube := node(t, f, nil)
+	soon(t, "the pod has its programs", func() bool { on, _ := f.plane.has(11); return on })
+
+	// A round or a sweep is at work: the answer waits for it.
+	r.r.turn.Lock()
+	answer := answered(r, 30*time.Second, question("web-1", "u1"))
+	notYet(t, 300*time.Millisecond, answer)
+	r.r.turn.Unlock()
+	if resp := within(t, 10*time.Second, answer); resp.Result != cni.Covered {
+		t.Errorf("answer %+v", resp)
+	}
+
+	// And while an answer is being worked out, the pod is not gone over, nor the node.
+	r.r.turn.Lock()
+	swept := make(chan struct{})
+	go func() { r.r.sweep(); close(swept) }()
+	if _, err := kube.CoreV1().Pods("shop").Update(context.Background(), pod("shop", "web-1", "u1", map[string]string{"app": "other"}), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-swept:
+		t.Error("the node was swept in the middle of an answer")
+	default:
+	}
+	if on, names := f.plane.has(11); !on || names != 2 {
+		t.Error("the pod was gone over in the middle of an answer")
+	}
+	r.r.turn.Unlock()
+	select {
+	case <-swept:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep never got its turn")
+	}
+	soon(t, "the pod is gone over once it is its turn", func() bool { on, names := f.plane.has(11); return !on && names == 0 })
+}
+
+// While the policies are set aside and taken up again, a pod they select is never said to
+// be selected by none: the agent says it cannot say, and the pod waits.
+func TestCoverWhileThePoliciesComeAndGo(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	r, _ := node(t, f, nil)
+	if resp := within(t, 5*time.Second, answered(r, 5*time.Second, question("web-1", "u1"))); resp.Result != cni.Covered {
+		t.Fatalf("to begin with: %+v", resp)
+	}
+	stop := make(chan struct{})
+	var (
+		busy    sync.WaitGroup
+		nothing atomic.Int64
+		covered atomic.Int64
+	)
+	for i := 0; i < 4; i++ {
+		busy.Add(1)
+		go func() {
+			defer busy.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				asking, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				switch r.Cover(asking, question("web-1", "u1")).Result {
+				case cni.Nothing:
+					nothing.Add(1)
+				case cni.Covered:
+					covered.Add(1)
+				}
+				cancel()
+			}
+		}()
+	}
+	for round := 0; round < 200; round++ {
+		r.r.setAside("the test sets the policies aside")
+		r.r.polMu.Lock()
+		r.r.restore()
+		r.r.polMu.Unlock()
+		r.r.enqueueAll()
+	}
+	close(stop)
+	busy.Wait()
+	if n := nothing.Load(); n != 0 {
+		t.Errorf("%d times the agent said no policy selects a pod that one selects", n)
+	}
+	if resp := within(t, 5*time.Second, answered(r, 5*time.Second, question("web-1", "u1"))); resp.Result != cni.Covered {
+		t.Errorf("in the end: %+v", resp)
+	}
+	t.Logf("covered %d times in between", covered.Load())
 }
 
 func TestCoverSaysWhatItWaitedFor(t *testing.T) {
@@ -230,7 +510,7 @@ func TestCoverBeforeTheFirstRound(t *testing.T) {
 	covered := answered(r, 10*time.Second, question("web-1", "u1"))
 	nothing := answered(r, 10*time.Second, question("other-1", "u2"))
 	notYet(t, 300*time.Millisecond, covered)
-	notYet(t, 0, nothing)
+	notYet(t, 50*time.Millisecond, nothing)
 
 	// One that gives up before that is told why.
 	if resp := within(t, 5*time.Second, answered(r, 100*time.Millisecond, question("web-1", "u1"))); resp.Result != cni.Unknown || !strings.Contains(resp.Message, "has not read") {

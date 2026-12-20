@@ -95,6 +95,11 @@ func (l *list) Set(v string) error {
 
 const defaultPinPath = "/sys/fs/bpf/fqdn-egress"
 
+// pluginGrace is how long the CNI plugin's binary stays on a node after its entry left the
+// chain: a runtime that read the chain a moment before may still be working through it
+// for some pod.
+const pluginGrace = 15 * time.Second
+
 func logger(level string) (*slog.Logger, error) {
 	var l slog.Level
 	if err := l.UnmarshalText([]byte(level)); err != nil {
@@ -122,6 +127,7 @@ func runAgent(args []string) error {
 		cniPlugin  = fs.String("cni-plugin", "/usr/local/bin/fqdn-egress-cni", "the CNI plugin's binary, which the agent copies to the host")
 		cniTimeout = fs.Duration("cni-timeout", 10*time.Second, "the longest a pod's start waits for the agent")
 		cniFailure = fs.String("cni-failure-policy", "Ignore", "what becomes of a pod when the agent did not give its word in that time: Ignore lets it start, Fail makes the kubelet try again")
+		cniRemove  = fs.Bool("cni-remove", false, "with -cni-bin-dir and -cni-conf-dir: take the CNI plugin off the node instead of keeping it there, for an agent that goes on without it")
 		resolvers  list
 		denied     list
 		allowed    list
@@ -174,7 +180,10 @@ func runAgent(args []string) error {
 			return fmt.Errorf("-startup-taint %q is no taint key: %s", *startTaint, strings.Join(problems, "; "))
 		}
 	}
-	withPlugin := *cniBin != "" || *cniConf != ""
+	withPlugin := (*cniBin != "" || *cniConf != "") && !*cniRemove
+	if *cniRemove && (*cniBin == "" || *cniConf == "") {
+		return errors.New("-cni-remove needs -cni-bin-dir and -cni-conf-dir: the plugin is taken out of what they hold")
+	}
 	if withPlugin {
 		if *cniBin == "" || *cniConf == "" {
 			return errors.New("-cni-bin-dir and -cni-conf-dir go together: the plugin needs its binary and its place in the chain")
@@ -279,6 +288,20 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *cniRemove {
+		// An agent that was told to do without the plugin takes it off its node: an entry
+		// that stayed would hold every pod's start for an agent that no longer answers it,
+		// and with the failure policy Fail would hold it for good.
+		go func() {
+			removed, err := cni.Remove(*cniBin, *cniConf, *cniRun, pluginGrace)
+			for _, what := range removed {
+				log.Info("took the CNI plugin off the node", "removed", what)
+			}
+			if err != nil {
+				log.Error("taking the CNI plugin off the node", "error", err)
+			}
+		}()
+	}
 	// The plugin's side: what answers it works on the maps, so it is waited for like the
 	// runner before they are closed.
 	var plugin sync.WaitGroup
@@ -294,9 +317,6 @@ func runAgent(args []string) error {
 		}
 		installer.Changed = runner.Kick
 		alive := filepath.Join(*cniRun, cni.AliveFile)
-		if err := cni.Touch(alive); err != nil {
-			log.Warn("the CNI plugin cannot be told that the agent runs", "file", alive, "error", err)
-		}
 		plugin.Add(4)
 		go func() { defer plugin.Done(); cni.Serve(ctx, ln, runner.Cover, log) }()
 		go func() { defer plugin.Done(); cni.Beat(ctx, alive, 5*time.Second, log) }()
@@ -489,7 +509,7 @@ func runCleanup(args []string) error {
 		if *cniBin == "" || *cniConf == "" {
 			return errors.New("-cni-bin-dir and -cni-conf-dir go together")
 		}
-		removed, err := cni.Remove(*cniBin, *cniConf, *cniRun)
+		removed, err := cni.Remove(*cniBin, *cniConf, *cniRun, pluginGrace)
 		for _, what := range removed {
 			fmt.Println("removed", what)
 		}

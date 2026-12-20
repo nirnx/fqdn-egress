@@ -148,7 +148,11 @@ func TestInARuntimesHands(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ADD: %v", err)
 			}
-			// The runtime gets what the VPC CNI's plugin reported, through this one.
+			// The runtime gets what the VPC CNI's plugin reported, through this one, in the
+			// version of the specification the configuration names.
+			if res.Version() != cniVersion {
+				t.Errorf("the result is of version %s", res.Version())
+			}
 			result, err := current.NewResultFromResult(res)
 			if err != nil {
 				t.Fatal(err)
@@ -169,9 +173,7 @@ func TestInARuntimesHands(t *testing.T) {
 				t.Errorf("the agent was asked %+v", q)
 			}
 
-			// The rest of a sandbox's life needs no agent and asks none.
-			cancel()
-			<-done
+			// The rest of a sandbox's life asks the agent nothing, though it is there.
 			// CHECK came with 0.4.0 of the specification.
 			if cniVersion != "0.3.1" {
 				if err := n.cni.CheckNetworkList(context.Background(), list, rt); err != nil {
@@ -226,7 +228,20 @@ func TestARuntimeWithoutAnAgent(t *testing.T) {
 		t.Errorf("notes %+v, %v", notes, err)
 	}
 
-	if _, err := Remove(n.bin, n.conf, n.run); err != nil {
+	// A runtime that read the chain before the plugin left it still finds the binary.
+	old := n.list()
+	leaving := make(chan error, 1)
+	go func() { _, err := Remove(n.bin, n.conf, n.run, 700*time.Millisecond); leaving <- err }()
+	for len(n.list().Plugins) != 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := n.cni.AddNetworkList(context.Background(), old, sandbox("web-3")); err != nil {
+		t.Errorf("ADD through a chain read before the plugin left it: %v", err)
+	}
+	if err := n.cni.DelNetworkList(context.Background(), old, sandbox("web-3")); err != nil {
+		t.Errorf("DEL through a chain read before the plugin left it: %v", err)
+	}
+	if err := <-leaving; err != nil {
 		t.Fatal(err)
 	}
 	list := n.list()
