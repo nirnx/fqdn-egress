@@ -1,5 +1,5 @@
 // fqdn-egress lets pods reach what their FQDNEgressPolicy names, by the addresses their own
-// DNS answers held. See README.md.
+// DNS answers held. See README.md and docs/.
 package main
 
 import (

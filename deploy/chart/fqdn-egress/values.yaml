@@ -50,7 +50,8 @@ stalePoliciesAfter: 0s
 # or when the agent says no policy selects the pod. The runtime starts no container before
 # that, so a pod the agent vouches for in time (see timeout) never reads a DNS answer the
 # programs did not see, also while the agent is being restarted or upgraded: the pod waits
-# for the next one. (An upgrade that replaces the maps is the exception the README names.)
+# for the next one. (An upgrade that replaces the maps is the exception docs/operations.md
+# names.)
 #
 # Without it the agent puts the programs on when it sees the interface appear, a moment
 # later; a pod that is quicker, or that starts while no agent runs, is refused what only a
