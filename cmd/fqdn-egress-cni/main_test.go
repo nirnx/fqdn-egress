@@ -181,6 +181,10 @@ func TestAnAgentThatAnswersIsAsked(t *testing.T) {
 	dir := t.TempDir()
 	var a agent
 	a.listen(t, dir, cni.Response{Result: cni.Covered, Names: 1})
+	// An agent that listens has shown a sign of life. This one's is gone.
+	if err := os.Remove(filepath.Join(dir, cni.AliveFile)); err != nil {
+		t.Fatal(err)
+	}
 	out, _, err := add4(t, stdin(dir), k8sArgs)
 	started(t, out, err)
 	if len(a.questions()) != 1 {

@@ -372,13 +372,22 @@ func TestAnInterfaceThatAppearsIsNoticed(t *testing.T) {
 	soon(t, "the agent has gone over the node and watches the interfaces", func() bool { return r.Ready() && w.placed.Load() == 1 })
 	// What the start queued for the pod is done with: from here on only the watch or the
 	// clock brings the agent back to it.
-	soon(t, "nothing is queued any more", func() bool {
+	idle := func() bool {
 		if r.r.queue.Len() != 0 {
 			return false
 		}
 		r.r.turn.Lock()
 		defer r.r.turn.Unlock()
 		return r.r.queue.Len() == 0
+	}
+	soon(t, "nothing is queued any more", func() bool {
+		// Twice, a moment apart: the worker may have taken something off the queue and
+		// not have its turn yet.
+		if !idle() {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+		return idle()
 	})
 	if on, _ := f.plane.has(11); on {
 		t.Fatal("programs on an interface that is not there")

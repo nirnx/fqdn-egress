@@ -60,9 +60,10 @@ cni:
   # To turn the plugin off again on nodes that have it: enabled false and remove true, for
   # one rollout. The agent then takes the plugin off its node, for which it still mounts
   # the directories, and is ready once it is off. Without that the entry stays in the
-  # nodes' CNI configuration until the VPC CNI next starts there, asking for an agent that
-  # no longer answers it: a pod's start waits a second for that at most once two minutes
-  # have passed, and nothing is tidy. Back to false after.
+  # nodes' CNI configuration until the VPC CNI next starts there and writes its file anew
+  # (for good in a chain that is not the VPC CNI's own), asking for an agent that no longer
+  # answers it: a pod's start waits a second for that at most once two minutes have
+  # passed, and nothing is tidy. Back to false after.
   remove: false
   # The host's directories of CNI plugins and of CNI configurations, and a directory the
   # agent and the plugin share. The agent mounts the three and writes to them. An upgrade
@@ -70,8 +71,8 @@ cni:
   binDir: /opt/cni/bin
   confDir: /etc/cni/net.d
   runDir: /run/fqdn-egress
-  # The longest a pod's start waits for the agent: from 1s to 2m, and the agent does not
-  # start with anything else. A pod the agent did not vouch for in that time starts all the
+  # The longest a pod's start waits for the agent, in whole seconds from 1s to 120s: the
+  # chart refuses anything else. A pod the agent did not vouch for in that time starts all the
   # same, as it would without the plugin; the plugin leaves a note if it can, and the agent
   # says so in its log and counts the notes it reads (fqdn_egress_cni_unanswered_total).
   # An agent that has shown no sign of life for two minutes is given a second.

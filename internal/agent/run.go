@@ -582,14 +582,18 @@ func (r *runner) work() {
 func (r *runner) reconcile(key string) (pod *corev1.Pod, waiting bool, err error) {
 	r.turn.Lock()
 	defer r.turn.Unlock()
-	return r.reconcileInTurn(key, netip.Addr{})
+	return r.reconcileInTurn(key, netip.Addr{}, "")
 }
 
 // reconcileInTurn is reconcile for a caller that holds turn. sandbox is the address the
-// CNI gave the pod's sandbox, where the caller has it from the CNI.
-func (r *runner) reconcileInTurn(key string, sandbox netip.Addr) (pod *corev1.Pod, waiting bool, err error) {
+// CNI gave the sandbox of the pod with the UID of, where the caller has it from the CNI:
+// it counts for that pod and no other that the API shows under the name by now.
+func (r *runner) reconcileInTurn(key string, sandbox netip.Addr, of string) (pod *corev1.Pod, waiting bool, err error) {
 	if obj, exists, _ := r.pods.GetStore().GetByKey(key); exists {
 		pod, _ = obj.(*corev1.Pod)
+	}
+	if pod == nil || string(pod.UID) != of {
+		sandbox = netip.Addr{}
 	}
 	_, had := r.a.linkOf(key)
 	waiting, err = r.a.ReconcileSandbox(key, pod, sandbox)

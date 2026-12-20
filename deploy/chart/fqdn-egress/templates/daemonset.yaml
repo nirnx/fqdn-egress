@@ -78,7 +78,15 @@ spec:
             - -cni-run-dir={{ $runDir }}
             {{- end }}
             {{- if $cni.enabled }}
-            - -cni-timeout={{ $cni.timeout | default "10s" }}
+            {{- $timeout := $cni.timeout | default "10s" | toString }}
+            {{- if not (regexMatch "^[0-9]{1,3}s$" $timeout) }}
+            {{- fail (printf "cni.timeout is %q: give it in whole seconds, from 1s to 120s" $timeout) }}
+            {{- end }}
+            {{- $seconds := trimSuffix "s" $timeout | atoi }}
+            {{- if or (lt $seconds 1) (gt $seconds 120) }}
+            {{- fail (printf "cni.timeout is %q: the agent takes from 1s to 120s" $timeout) }}
+            {{- end }}
+            - -cni-timeout={{ $timeout }}
             {{- else if $cni.remove }}
             - -cni-remove
             {{- end }}

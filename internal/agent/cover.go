@@ -157,7 +157,7 @@ func (r *runner) coverNow(ctx context.Context, key string, req cni.Request) (res
 	// once the sandbox is up, which it is not before this is answered. The CNI's word for
 	// the address goes along; one that cannot be read is none.
 	sandbox, _ := netip.ParseAddr(req.Address)
-	pod, waiting, err := r.reconcileInTurn(key, sandbox)
+	pod, waiting, err := r.reconcileInTurn(key, sandbox, req.UID)
 	if !mine(pod) {
 		return unknown("the API has not shown the agent this pod yet"), false
 	}

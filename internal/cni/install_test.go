@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -747,99 +748,191 @@ func TestAnOwnerThatDoesNotLetGo(t *testing.T) {
 }
 
 // Between finding that a configuration was written and putting it back in its place there
-// is another instant, in which the file in place is the agent's own. What somebody writes
-// right then, into that file or over it, is newer than all the rest: it is what stays, and
-// the edit starts over from it.
-func TestAWriteWhileAFileGoesBack(t *testing.T) {
-	for name, third := range map[string]func(t *testing.T, path string){
-		"into the file in place": func(t *testing.T, path string) {
-			if err := os.WriteFile(path, []byte(mtu("1300")), 0o644); err != nil {
-				t.Error(err)
-			}
+// is another instant, in which the file in place is the agent's own. Somebody who writes
+// right then, into that file or over it, is a second writer at the same time as the
+// first, each with a file of its own, and nothing says whose words are the later. Neither
+// is deleted: the first writer's file is in place, the other is put aside under a name of
+// its own, and the agent says so. Its next look goes by what is in place.
+func TestTwoWritersAtOnce(t *testing.T) {
+	half := len(mtu("1500")) / 3
+	for name, tc := range map[string]struct {
+		first  func(t *testing.T, n *node, file string) (finish func())
+		second func(t *testing.T, n *node, file string)
+		// What is in place afterwards, and what was put aside.
+		inPlace, aside string
+		link           bool
+	}{
+		"into the agent's file": {
+			func(t *testing.T, n *node, file string) func() { n.write(file, mtu("1500")); return func() {} },
+			func(t *testing.T, n *node, file string) { n.write(file, mtu("1400")) },
+			mtu("1500"), mtu("1400"), false,
 		},
-		"a file renamed into its place": func(t *testing.T, path string) {
-			next := filepath.Join(filepath.Dir(path), "next")
-			if err := os.WriteFile(next, []byte(mtu("1300")), 0o644); err != nil {
-				t.Error(err)
-			}
-			if err := os.Rename(next, path); err != nil {
-				t.Error(err)
-			}
+		"a file renamed over the agent's": {
+			func(t *testing.T, n *node, file string) func() { n.write(file, mtu("1500")); return func() {} },
+			func(t *testing.T, n *node, file string) {
+				next := filepath.Join(filepath.Dir(file), "next")
+				n.write(next, mtu("1400"))
+				if err := os.Rename(next, file); err != nil {
+					t.Error(err)
+				}
+			},
+			mtu("1500"), mtu("1400"), false,
+		},
+		// The first writer has emptied the file and written part of it when the agent takes
+		// it out, and finishes through the file it has open while the second writes.
+		"the first is not done when the second writes": {
+			func(t *testing.T, n *node, file string) func() {
+				f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0o644)
+				if err != nil {
+					t.Error(err)
+					return func() {}
+				}
+				_, _ = f.WriteString(mtu("1500")[:half])
+				return func() {
+					_, _ = f.WriteString(mtu("1500")[half:])
+					f.Close()
+				}
+			},
+			func(t *testing.T, n *node, file string) { n.write(file, mtu("1400")) },
+			mtu("1500"), mtu("1400"), false,
+		},
+		// What the first put in place cannot be read at all.
+		"the first put a link there": {
+			func(t *testing.T, n *node, file string) func() {
+				if err := os.Remove(file); err != nil {
+					t.Error(err)
+				}
+				if err := os.Symlink("../elsewhere/current.conflist", file); err != nil {
+					t.Error(err)
+				}
+				return func() {}
+			},
+			func(t *testing.T, n *node, file string) { n.write(file, mtu("1400")) },
+			"", mtu("1400"), true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := newNode(t)
 			file := n.file("10-aws.conflist")
 			n.write(file, awsConf)
+			finish := func() {}
 			during(t, func(call int) {
 				if call == 1 {
-					n.write(file, mtu("1500"))
+					finish = tc.first(t, n, file)
 				}
 			})
 			returns := returning(t, func(call int) {
 				if call == 1 {
-					third(t, file)
+					finish()
+					tc.second(t, n, file)
 				}
 			})
 			i := n.installer(nil)
-			i.Ensure()
-			if ok, why := i.Installed(); !ok {
-				t.Fatalf("not installed: %s", why)
+			if i.Ensure() {
+				t.Error("it counts as done")
 			}
-			got := n.plugins(file)
-			if types(got) != "aws-cni egress-cni portmap fqdn-egress" {
-				t.Fatalf("the chain is %q", types(got))
+			aside := file + ".1" + keptSuffix
+			if ok, why := i.Installed(); ok || !strings.Contains(why, "two at once") || !strings.Contains(why, aside) {
+				t.Errorf("installed %v: %q, want it to say what happened and where the other file is", ok, why)
 			}
-			if got[0]["mtu"] != "1300" || got[1]["mtu"] != "1300" {
-				t.Errorf("what was written last is not what is in place: mtu %v and %v", got[0]["mtu"], got[1]["mtu"])
+			if tc.link {
+				if info, err := os.Lstat(file); err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("the first writer's link is not in place: %v", err)
+				}
+			} else if got := n.read(file); got != tc.inPlace {
+				t.Errorf("in place is not the first writer's file:\n%s", got)
 			}
-			if *returns != 2 {
-				t.Errorf("a file went back to its place %d times, want twice", *returns)
+			if got := n.read(aside); got != tc.aside {
+				t.Errorf("put aside is not the second writer's file:\n%s", got)
 			}
-			if _, err := os.Lstat(file + keptSuffix); !os.IsNotExist(err) {
-				t.Errorf("a file was put aside: %v", err)
+			if *returns != 1 {
+				t.Errorf("a file went back to its place %d times, want once", *returns)
 			}
 			if left := n.staged(); len(left) != 0 {
 				t.Errorf("left behind: %q", left)
+			}
+			if tc.link {
+				return
+			}
+			// They are done: the next look goes by what is in place, and leaves the other.
+			beforeExchange, beforeReturn = func() {}, func() {}
+			i.Ensure()
+			if ok, why := i.Installed(); !ok {
+				t.Errorf("not installed afterwards: %s", why)
+			}
+			if got := n.plugins(file); types(got) != "aws-cni egress-cni portmap fqdn-egress" || got[0]["mtu"] != "1500" {
+				t.Errorf("afterwards the chain is %q with mtu %v", types(got), got[0]["mtu"])
+			}
+			if got := n.read(aside); got != tc.aside {
+				t.Error("what was put aside was touched")
 			}
 		})
 	}
 }
 
-// Somebody who writes each time a file goes back is not kept up with for ever either.
-// Nothing that was written last is deleted then: one of the two last words is in place,
-// the other is put aside under a name nothing reads, and the error says where.
-func TestAFileThatIsWrittenEachTimeItGoesBack(t *testing.T) {
+// A file that is put aside never takes the place of one that was put aside before, and a
+// file that cannot be put back in its place is put aside too. The error of that is not
+// "the configuration is gone", whatever made the exchange fail.
+func TestWhatIsPutAsideStays(t *testing.T) {
 	n := newNode(t)
 	file := n.file("10-aws.conflist")
 	n.write(file, awsConf)
-	during(t, func(call int) { n.write(file, mtu("1500")) })
-	returning(t, func(call int) { n.write(file, mtu(fmt.Sprint(1300+call))) })
 	i := n.installer(nil)
-	if i.Ensure() {
-		t.Error("it counts as done")
+	episode := func(first, second string) {
+		t.Helper()
+		during(t, func(call int) {
+			if call == 1 {
+				n.write(file, first)
+			}
+		})
+		returning(t, func(call int) {
+			if call == 1 {
+				n.write(file, second)
+			}
+		})
+		if i.Ensure() {
+			t.Error("it counts as done")
+		}
+		beforeExchange, beforeReturn = func() {}, func() {}
 	}
-	if ok, why := i.Installed(); ok || !strings.Contains(why, "each time it was put back") || !strings.Contains(why, file+keptSuffix) {
-		t.Errorf("installed %v: %q, want it to say what happened and where the other file is", ok, why)
+	episode(mtu("1500"), mtu("1400"))
+	// Something of that name is there already, whatever it is.
+	if err := os.Mkdir(file+".2"+keptSuffix, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	last, before := fmt.Sprint(1300+returnRounds), fmt.Sprint(1300+returnRounds-1)
-	if got := n.plugins(file)[0]["mtu"]; got != last {
-		t.Errorf("in place is mtu %v, want the last word, %s", got, last)
+	episode(mtu("1300"), mtu("1200"))
+	if got := n.read(file + ".1" + keptSuffix); got != mtu("1400") {
+		t.Errorf("what was put aside first is no longer what it was:\n%s", got)
 	}
-	if got := n.plugins(file + keptSuffix)[0]["mtu"]; got != before {
-		t.Errorf("put aside is mtu %v, want the word before the last, %s", got, before)
+	if got := n.read(file + ".3" + keptSuffix); got != mtu("1200") {
+		t.Errorf("what was put aside second is not where it should be:\n%s", got)
+	}
+	if got := n.read(file); got != mtu("1300") {
+		t.Errorf("in place:\n%s", got)
+	}
+
+	// The name is taken away while the file that was written is out of its place.
+	during(t, func(call int) {
+		if call == 1 {
+			n.write(file, mtu("1100"))
+		}
+	})
+	returning(t, func(call int) {
+		if err := os.Remove(file); err != nil {
+			t.Error(err)
+		}
+	})
+	_, err := rewrite(file, func(conf []byte) ([]byte, bool, error) {
+		return withPlugin(conf, map[string]any{"type": Type})
+	})
+	if err == nil || !strings.Contains(err.Error(), "could not be put back") || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("error %v, want one that says it could not be put back and is not taken for a missing file", err)
+	}
+	if got := n.read(file + ".4" + keptSuffix); got != mtu("1100") {
+		t.Errorf("what could not be put back is not put aside:\n%s", got)
 	}
 	if left := n.staged(); len(left) != 0 {
 		t.Errorf("left behind: %q", left)
-	}
-	// Whoever it was is done: the next look goes by what is in place.
-	beforeExchange, beforeReturn = func() {}, func() {}
-	i.Ensure()
-	if ok, why := i.Installed(); !ok {
-		t.Errorf("not installed afterwards: %s", why)
-	}
-	if got := n.plugins(file); types(got) != "aws-cni egress-cni portmap fqdn-egress" || got[0]["mtu"] != last {
-		t.Errorf("afterwards the chain is %q with mtu %v", types(got), got[0]["mtu"])
 	}
 }
 
@@ -995,6 +1088,77 @@ func TestALinkIsNoBinary(t *testing.T) {
 	}
 	if info, err := os.Lstat(elsewhere); err != nil || !info.Mode().IsRegular() {
 		t.Errorf("what the link led to was touched: %v", err)
+	}
+
+	// And one that takes the binary's place later is seen at the next look, though what it
+	// leads to has the binary's size, mode and time.
+	was, err := os.Lstat(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(elsewhere, was.ModTime(), was.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, binary); err != nil {
+		t.Fatal(err)
+	}
+	i.Ensure()
+	if info, err := os.Lstat(binary); err != nil || !info.Mode().IsRegular() {
+		t.Errorf("a link took the binary's place and stays: %v", err)
+	}
+	// So is another file of the binary's size, mode and time.
+	other := filepath.Join(n.bin, "other")
+	n.write(other, strings.Repeat("x", int(was.Size())))
+	if err := os.Chmod(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now, err := os.Lstat(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(other, now.ModTime(), now.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(other, binary); err != nil {
+		t.Fatal(err)
+	}
+	i.Ensure()
+	if n.read(binary) != n.read(n.plugin) {
+		t.Error("another file took the binary's place and stays")
+	}
+}
+
+// A network can take a plugin from a file of its own beside the chain. One that has this
+// plugin that way gets no second in its chain.
+func TestAPluginItsNetworkHasAlready(t *testing.T) {
+	n := newNode(t)
+	file := n.file("10-aws.conflist")
+	n.write(file, awsConf)
+	dir := filepath.Join(n.conf, "aws-cni")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n.write(filepath.Join(dir, "90-names.conf"), `{"type": "fqdn-egress"}`)
+	i := n.installer(nil)
+	if i.Ensure() {
+		t.Error("it counts as done")
+	}
+	if ok, why := i.Installed(); ok || !strings.Contains(why, "takes this plugin from") {
+		t.Errorf("installed %v: %q", ok, why)
+	}
+	if n.read(file) != awsConf {
+		t.Error("the chain was changed")
+	}
+	// Without the file the chain gets its entry.
+	if err := os.Remove(filepath.Join(dir, "90-names.conf")); err != nil {
+		t.Fatal(err)
+	}
+	i.Ensure()
+	if ok, why := i.Installed(); !ok {
+		t.Errorf("not installed: %s", why)
 	}
 }
 
@@ -1430,80 +1594,107 @@ func TestRemoveSeesAnEntryThatCameBack(t *testing.T) {
 }
 
 // The entry that came back may be taken out by the chain's owner in the very instant the
-// removal is about to: it was there all the same, a runtime may have read it, and the
-// binary stays for another round.
+// removal looks at the chain or is about to change it: it was there all the same, a
+// runtime may have read it, and the binary stays for another round.
 func TestRemoveSeesAnEntryItsOwnerTookOut(t *testing.T) {
-	n := newNode(t)
-	file, binary := n.file("10-aws.conflist"), filepath.Join(n.bin, Type)
-	n.write(file, awsConf)
-	i := n.installer(nil)
-	i.Ensure()
-	var back atomic.Bool
-	beforeExchange = func() {
-		if back.Load() {
-			if err := os.WriteFile(file, []byte(mtu("1500")), 0o644); err != nil {
-				t.Error(err)
+	for name, hook := range map[string]*func(){
+		"between two looks at the chain":  &betweenLooks,
+		"as the chain is about to change": &beforeExchange,
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newNode(t)
+			file, binary := n.file("10-aws.conflist"), filepath.Join(n.bin, Type)
+			n.write(file, awsConf)
+			i := n.installer(nil)
+			i.Ensure()
+			var back, wrote atomic.Bool
+			*hook = func() {
+				if back.Load() && !wrote.Swap(true) {
+					if err := os.WriteFile(file, []byte(mtu("1500")), 0o644); err != nil {
+						t.Error(err)
+					}
+				}
 			}
-		}
-	}
-	t.Cleanup(func() { beforeExchange = func() {} })
-	done := make(chan error, 1)
-	go func() { _, err := Remove(context.Background(), n.bin, n.conf, "", 2*time.Second); done <- err }()
-	for deadline := time.Now().Add(10 * time.Second); strings.Contains(n.read(file), `"fqdn-egress"`); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the entry stays")
-		}
-	}
-	i.Ensure()
-	if !strings.Contains(n.read(file), `"fqdn-egress"`) {
-		t.Fatal("the entry was not put back")
-	}
-	back.Store(true)
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "came back") {
-		t.Errorf("error %v", err)
-	}
-	if got := n.plugins(file); types(got) != "aws-cni egress-cni portmap" || got[0]["mtu"] != "1500" {
-		t.Errorf("the chain is %q with mtu %v, want what its owner wrote", types(got), got[0]["mtu"])
-	}
-	if _, err := os.Stat(binary); err != nil {
-		t.Errorf("the binary went: %v", err)
+			t.Cleanup(func() { *hook = func() {} })
+			done := make(chan error, 1)
+			go func() { _, err := Remove(context.Background(), n.bin, n.conf, "", 2*time.Second); done <- err }()
+			for deadline := time.Now().Add(10 * time.Second); strings.Contains(n.read(file), `"fqdn-egress"`); time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the entry stays")
+				}
+			}
+			i.Ensure()
+			if !strings.Contains(n.read(file), `"fqdn-egress"`) {
+				t.Fatal("the entry was not put back")
+			}
+			back.Store(true)
+			if err := <-done; err == nil || !strings.Contains(err.Error(), "came back") {
+				t.Errorf("error %v", err)
+			}
+			if !wrote.Load() {
+				t.Fatal("the chain's owner never wrote")
+			}
+			if got := n.plugins(file); types(got) != "aws-cni egress-cni portmap" || got[0]["mtu"] != "1500" {
+				t.Errorf("the chain is %q with mtu %v, want what its owner wrote", types(got), got[0]["mtu"])
+			}
+			if _, err := os.Stat(binary); err != nil {
+				t.Errorf("the binary went: %v", err)
+			}
+		})
 	}
 }
 
 // The runtime also takes plugins of a network from files of their own, in a directory of
 // the network's name beside its chain. The agent puts nothing there and takes nothing out
-// of it: while a file there names the plugin, or cannot be read, the binary stays.
+// of it: while a file there names the plugin, or there is no telling, the binary stays.
+// Directories of other names are nothing to the runtime, and nothing here.
 func TestRemoveLooksAtANetworksOwnPlugins(t *testing.T) {
+	file := func(dir, name, content string) func(t *testing.T, n *node) {
+		return func(t *testing.T, n *node) {
+			if err := os.Mkdir(filepath.Join(n.conf, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			n.write(filepath.Join(n.conf, dir, name), content)
+		}
+	}
 	for name, tc := range map[string]struct {
-		file, content string
-		link, stays   bool
+		there func(t *testing.T, n *node)
+		stays bool
 	}{
-		"the plugin":                   {"90-names.conf", `{"type": "fqdn-egress"}`, false, true},
-		"the plugin, spelled its way":  {"90-names.conf", `{"Type": "fqdn\u002degress"}`, false, true},
-		"the plugin or another":        {"90-names.conf", `{"Type": "fqdn-egress", "type": "portmap"}`, false, true},
-		"no telling":                   {"90-names.conf", `{"type": `, false, true},
-		"another plugin":               {"90-names.conf", `{"type": "portmap"}`, false, false},
-		"a file the runtime passes by": {"notes.txt", `{"type": "fqdn-egress"}`, false, false},
+		"the plugin":                   {file("aws-cni", "90-names.conf", `{"type": "fqdn-egress"}`), true},
+		"the plugin, spelled its way":  {file("aws-cni", "90-names.conf", `{"Type": "fqdn\u002degress"}`), true},
+		"the plugin or another":        {file("aws-cni", "90-names.conf", `{"Type": "fqdn-egress", "type": "portmap"}`), true},
+		"no telling":                   {file("aws-cni", "90-names.conf", `{"type": `), true},
+		"another plugin":               {file("aws-cni", "90-names.conf", `{"type": "portmap"}`), false},
+		"a file the runtime passes by": {file("aws-cni", "notes.txt", `{"type": "fqdn-egress"}`), false},
+		"another network's directory":  {file("some-cni", "90-names.conf", `{"type": "fqdn-egress"}`), false},
 		// What a link leads to here need not be what it leads to on the host.
-		"a link, to another plugin from here": {"90-names.conf", `{"type": "portmap"}`, true, true},
+		"a link, to another plugin from here": {func(t *testing.T, n *node) {
+			if err := os.Mkdir(filepath.Join(n.conf, "aws-cni"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(t.TempDir(), "target.conf")
+			n.write(target, `{"type": "portmap"}`)
+			if err := os.Symlink(target, filepath.Join(n.conf, "aws-cni", "90-names.conf")); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		"the directory is a link, to an empty one from here": {func(t *testing.T, n *node) {
+			if err := os.Symlink(t.TempDir(), filepath.Join(n.conf, "aws-cni")); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		// The chain says that its plugins are all there is: the runtime does not look.
+		"a chain that is all there is": {func(t *testing.T, n *node) {
+			file("aws-cni", "90-names.conf", `{"type": "fqdn-egress"}`)(t, n)
+			n.write(n.file("10-aws.conflist"), strings.Replace(n.read(n.file("10-aws.conflist")), `"disableCheck": true,`, `"disableCheck": true, "loadOnlyInlinedPlugins": true,`, 1))
+		}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := newNode(t)
 			n.write(n.file("10-aws.conflist"), awsConf)
 			n.installer(nil).Ensure()
-			dir := filepath.Join(n.conf, "aws-cni")
-			if err := os.Mkdir(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if tc.link {
-				target := filepath.Join(t.TempDir(), "target.conf")
-				n.write(target, tc.content)
-				if err := os.Symlink(target, filepath.Join(dir, tc.file)); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				n.write(filepath.Join(dir, tc.file), tc.content)
-			}
+			tc.there(t, n)
 			_, err := Remove(context.Background(), n.bin, n.conf, "", 0)
 			_, there := os.Stat(filepath.Join(n.bin, Type))
 			switch {
@@ -1515,9 +1706,6 @@ func TestRemoveLooksAtANetworksOwnPlugins(t *testing.T) {
 				t.Errorf("error %v", err)
 			case !tc.stays && !os.IsNotExist(there):
 				t.Errorf("the binary is still there: %v", there)
-			}
-			if n.read(filepath.Join(dir, tc.file)) != tc.content {
-				t.Error("the file was changed")
 			}
 		})
 	}

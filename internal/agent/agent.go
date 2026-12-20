@@ -93,10 +93,11 @@ type Agent struct {
 //   - when the host reaches over it the address the CNI has just given the pod's sandbox
 //     (sandbox): the API shows a sandbox's address only once the sandbox is up, and for a
 //     pod whose sandbox is made again it shows the address of the one before until then;
-//   - when the maps have it on record as this pod's: an agent put the programs on this
-//     very interface for this very pod, and the pod's next sandbox gets another one. That
-//     is what is left of the CNI's word once the question is answered, and what the next
-//     agent goes by.
+//   - when the maps have it on record as this pod's and it carries the programs: an agent
+//     put them on this very interface for this very pod. The pod's next sandbox gets
+//     another interface, and one that came by the same number carries none. That is what
+//     is left of the CNI's word once the question is answered, and what the next agent
+//     goes by.
 //
 // Called with a.mu held.
 func (a *Agent) find(pod *corev1.Pod, sandbox netip.Addr) (Link, bool, error) {
@@ -119,6 +120,13 @@ func (a *Agent) find(pod *corev1.Pod, sandbox netip.Addr) (Link, bool, error) {
 		return Link{}, false, fmt.Errorf("reading whose interface %s is: %w", link.Name, err)
 	}
 	if !known || owner != ownerOf(pod.UID) {
+		return Link{}, false, nil
+	}
+	on, err := a.dp.Carries(link.Index)
+	if err != nil {
+		return Link{}, false, fmt.Errorf("reading what is on interface %s: %w", link.Name, err)
+	}
+	if !on {
 		return Link{}, false, nil
 	}
 	return link, true, nil

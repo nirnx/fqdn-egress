@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/nirnx/fqdn-egress/internal/cni"
@@ -208,12 +209,19 @@ func TestCoverGoesByTheAddressTheCNIGave(t *testing.T) {
 	}
 	shows("10.0.0.5")
 	// The new sandbox's interface, which the host reaches by the new address alone.
-	f.wires.plug("shop/web-1", 21)
-	f.wires.route("shop/web-1", "10.0.0.9")
+	f.wires.replug("shop/web-1", 21, "10.0.0.9")
 
 	resp := within(t, 5*time.Second, answered(r, 300*time.Millisecond, question("web-1", "u1")))
 	if resp.Result != cni.Unknown || !strings.Contains(resp.Message, "no interface") {
 		t.Errorf("going by the address of the sandbox before: %+v", resp)
+	}
+	// The CNI's word for the sandbox of another pod of the name is nothing to this one,
+	// should the API show this one by the time the question is looked at.
+	r.r.turn.Lock()
+	_, waiting, err := r.r.reconcileInTurn("shop/web-1", netip.MustParseAddr("10.0.0.9"), "u0")
+	r.r.turn.Unlock()
+	if err != nil || !waiting {
+		t.Errorf("going by the address the CNI gave another pod of the name: waiting %v, error %v", waiting, err)
 	}
 	req := question("web-1", "u1")
 	req.Address = "10.0.0.9"
@@ -243,8 +251,7 @@ func TestCoverGoesByTheAddressTheCNIGave(t *testing.T) {
 	// The next sandbox is made with nobody telling the agent: another interface, which the
 	// host reaches by an address the API does not show yet. Nothing makes it pass for the
 	// pod's until the API does.
-	f.wires.plug("shop/web-1", 22)
-	f.wires.route("shop/web-1", "10.0.0.13")
+	f.wires.replug("shop/web-1", 22, "10.0.0.13")
 	if round() {
 		t.Error("an interface passes for the pod's though nothing says it is")
 	}
@@ -279,8 +286,7 @@ func TestWhoseAnInterfaceIs(t *testing.T) {
 		}
 		return ok
 	}
-	f.wires.plug("shop/web-1", 21)
-	f.wires.route("shop/web-1", "10.0.0.9")
+	f.wires.replug("shop/web-1", 21, "10.0.0.9")
 
 	// The API is behind the CNI: its word is the address of the sandbox before.
 	if found(at("10.0.0.5"), "") {
@@ -300,9 +306,13 @@ func TestWhoseAnInterfaceIs(t *testing.T) {
 	// Once the programs are on it for the pod, that is on record, and the record is what
 	// counts when the API's word is old: also when it comes late, after the question, and
 	// for the next agent, which was never told the CNI's.
-	f.plane.mu.Lock()
-	f.plane.owners[21] = ownerOf("u1")
-	f.plane.mu.Unlock()
+	record := func(ifindex int, uid types.UID, carries bool) {
+		f.plane.mu.Lock()
+		defer f.plane.mu.Unlock()
+		f.plane.owners[uint32(ifindex)] = ownerOf(uid)
+		f.plane.attached[ifindex] = carries
+	}
+	record(21, "u1", true)
 	if !found(at("10.0.0.5"), "") {
 		t.Error("not found by the maps' record")
 	}
@@ -311,9 +321,15 @@ func TestWhoseAnInterfaceIs(t *testing.T) {
 	if found(other, "") {
 		t.Error("the record of one pod makes the interface pass for another of the name")
 	}
+	// An interface that came by the number of one that is gone carries no programs: the
+	// record is of the one before.
+	record(21, "u1", false)
+	if found(at("10.0.0.5"), "") {
+		t.Error("a record without programs makes an interface pass")
+	}
 	// The pod's next sandbox is another interface: no record, and nothing else for it yet.
-	f.wires.plug("shop/web-1", 22)
-	f.wires.route("shop/web-1", "10.0.0.13")
+	record(21, "u1", true)
+	f.wires.replug("shop/web-1", 22, "10.0.0.13")
 	if found(at("10.0.0.5"), "") {
 		t.Error("the record of the interface before makes the next one pass")
 	}
@@ -330,8 +346,7 @@ func TestTheNextAgentGoesByTheRecord(t *testing.T) {
 	f.a.SetPolicy(policyObject(t, webPolicy))
 	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
 	web.Status.PodIP = "10.0.0.5"
-	f.wires.plug("shop/web-1", 21)
-	f.wires.route("shop/web-1", "10.0.0.9")
+	f.wires.replug("shop/web-1", 21, "10.0.0.9")
 	if waiting, err := f.a.ReconcileSandbox("shop/web-1", web, netip.MustParseAddr("10.0.0.9")); waiting || err != nil {
 		t.Fatalf("with the CNI's word: waiting %v, error %v", waiting, err)
 	}

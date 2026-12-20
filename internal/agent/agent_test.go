@@ -199,20 +199,22 @@ func (w *wires) Find(namespace, name string, ip netip.Addr) (Link, bool, error) 
 	return l, ok, nil
 }
 
-// route says which address the host reaches over the pod's interface.
-func (w *wires) route(key, addr string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.routes == nil {
-		w.routes = map[string]netip.Addr{}
-	}
-	w.routes[key] = netip.MustParseAddr(addr)
-}
-
 func (w *wires) plug(key string, index int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.links[key] = Link{Index: index, Name: "veth" + key}
+}
+
+// replug is another interface for the pod, which the host reaches by another address: one
+// step, as for the host.
+func (w *wires) replug(key string, index int, addr string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.links[key] = Link{Index: index, Name: "veth" + key}
+	if w.routes == nil {
+		w.routes = map[string]netip.Addr{}
+	}
+	w.routes[key] = netip.MustParseAddr(addr)
 }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
