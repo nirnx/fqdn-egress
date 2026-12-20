@@ -370,10 +370,24 @@ func TestAnInterfaceThatAppearsIsNoticed(t *testing.T) {
 	w := &watcher{events: make(chan LinkEvent)}
 	r, _ := node(t, f, func(cfg *RunConfig) { cfg.Watcher = w })
 	soon(t, "the agent has gone over the node and watches the interfaces", func() bool { return r.Ready() && w.placed.Load() == 1 })
+	// What the start queued for the pod is done with: from here on only the watch or the
+	// clock brings the agent back to it.
+	soon(t, "nothing is queued any more", func() bool {
+		if r.r.queue.Len() != 0 {
+			return false
+		}
+		r.r.turn.Lock()
+		defer r.r.turn.Unlock()
+		return r.r.queue.Len() == 0
+	})
 	if on, _ := f.plane.has(11); on {
 		t.Fatal("programs on an interface that is not there")
 	}
 	f.wires.plug("shop/web-1", 11)
+	time.Sleep(300 * time.Millisecond)
+	if on, _ := f.plane.has(11); on {
+		t.Fatal("programs on an interface that nobody reported")
+	}
 	select {
 	case w.events <- LinkEvent{Name: w.Expected("shop", "web-1"), Index: 11}:
 	case <-time.After(5 * time.Second):

@@ -162,6 +162,9 @@ func (i *Installer) watch() (<-chan struct{}, func()) {
 		}
 		return nil, func() {}
 	}
+	if i.blind {
+		i.Log.Info("the CNI configuration directory is watched again", "directory", i.ConfDir)
+	}
 	i.blind = false
 	return changes, stop
 }
@@ -222,7 +225,7 @@ func (i *Installer) ensure() (string, error) {
 
 func (i *Installer) ensureBinary() error {
 	dst := filepath.Join(i.BinDir, Type)
-	if info, err := os.Stat(dst); err == nil && i.binary != (stamp{}) && stampOf(info) == i.binary {
+	if info, err := os.Lstat(dst); err == nil && i.binary != (stamp{}) && stampOf(info) == i.binary {
 		return nil
 	}
 	same, err := sameFile(i.Plugin, dst)
@@ -237,7 +240,7 @@ func (i *Installer) ensureBinary() error {
 		defer src.Close()
 		// Renamed into place: a plugin that is running goes on with the file it started
 		// from, and no start finds half a binary.
-		tmp, err := stage(dst, src, 0o755, nil)
+		tmp, _, err := stage(dst, src, 0o755, nil)
 		if err != nil {
 			return err
 		}
@@ -252,7 +255,7 @@ func (i *Installer) ensureBinary() error {
 	if err := syncDir(i.BinDir); err != nil {
 		return err
 	}
-	info, err := os.Stat(dst)
+	info, err := os.Lstat(dst)
 	if err != nil {
 		return err
 	}
@@ -260,20 +263,21 @@ func (i *Installer) ensureBinary() error {
 	return nil
 }
 
-// sameFile reports whether b is a's bytes and may be run.
+// sameFile reports whether b is a file with a's bytes that may be run. A link is not: where
+// it leads for the agent is not where it leads on the host.
 func sameFile(a, b string) (bool, error) {
 	ia, err := os.Stat(a)
 	if err != nil {
 		return false, err
 	}
-	ib, err := os.Stat(b)
+	ib, err := os.Lstat(b)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if ia.Size() != ib.Size() || ib.Mode().Perm() != 0o755 {
+	if !ib.Mode().IsRegular() || ia.Size() != ib.Size() || ib.Mode().Perm() != 0o755 {
 		return false, nil
 	}
 	sa, err := sum(a)
@@ -303,17 +307,17 @@ func sum(path string) ([sha256.Size]byte, error) {
 }
 
 // stage writes a file beside path, whole and on disk, to take path's place, and returns
-// its name. With like, the file gets that file's owner, or the staging fails: a
-// configuration does not change hands for being edited.
-func stage(path string, content io.Reader, mode fs.FileMode, like fs.FileInfo) (string, error) {
+// its name and what it is. With like, the file gets that file's owner, or the staging
+// fails: a configuration does not change hands for being edited.
+func stage(path string, content io.Reader, mode fs.FileMode, like fs.FileInfo) (string, fs.FileInfo, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*"+stagedSuffix)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	fail := func(err error) (string, error) {
+	fail := func(err error) (string, fs.FileInfo, error) {
 		tmp.Close()
 		os.Remove(tmp.Name())
-		return "", err
+		return "", nil, err
 	}
 	if _, err := io.Copy(tmp, content); err != nil {
 		return fail(err)
@@ -337,11 +341,15 @@ func stage(path string, content io.Reader, mode fs.FileMode, like fs.FileInfo) (
 	if err := tmp.Sync(); err != nil {
 		return fail(err)
 	}
+	made, err := tmp.Stat()
+	if err != nil {
+		return fail(err)
+	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmp.Name())
-		return "", err
+		return "", nil, err
 	}
-	return tmp.Name(), nil
+	return tmp.Name(), made, nil
 }
 
 // sweepStaged removes what a process that stopped in the middle of a replacement left in
@@ -362,8 +370,8 @@ func sweepStaged(dir string) {
 }
 
 // syncDir puts a directory's entries on disk, so that what was put into it is there after
-// the host lost power. Only the binary needs that: a configuration that is not as the
-// agent left it is put right when the agent starts.
+// the host lost power. The binary needs that before a chain names it, and the chains before
+// the binary goes. A chain that lost its entry that way gets it back when the agent starts.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -402,9 +410,10 @@ func chainFile(dir string) (string, error) {
 	return filepath.Join(dir, names[0]), nil
 }
 
-// readConf reads a configuration whole.
+// readConf reads a configuration whole: the file of that name itself. Where a link of the
+// name leads, seen from the agent, need not be where it leads on the host.
 func readConf(path string) ([]byte, fs.FileInfo, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -412,6 +421,9 @@ func readConf(path string) ([]byte, fs.FileInfo, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, errors.New("it is not a regular file")
 	}
 	conf, err := io.ReadAll(io.LimitReader(f, maxConf+1))
 	if err != nil {
@@ -424,15 +436,22 @@ func readConf(path string) ([]byte, fs.FileInfo, error) {
 }
 
 var (
-	// beforeExchange stands in tests for the moment between reading a configuration and
-	// putting another in its place, which is when its owner must not write and may.
+	// beforeExchange and beforeReturn stand in tests for the moments in which a
+	// configuration's owner must not write and may: between reading it and putting another
+	// in its place, and between finding that it was written and putting it back.
 	beforeExchange = func() {}
+	beforeReturn   = func() {}
 	// How long a configuration its owner is writing is given to be all there.
 	settlePatience = 5 * time.Second
 	// How many times in a row a configuration is edited anew because its owner wrote it
-	// meanwhile.
+	// meanwhile, and how many times in a row one that was written is put back in its place.
 	exchangeRounds = 4
+	returnRounds   = 6
 )
+
+// What a file that was taken out of a configuration's place is called when nobody could
+// tell any more whether it is the newest there is. It stays for a person to look at.
+const keptSuffix = ".fqdn-egress-kept"
 
 // rewrite puts what edit makes of a configuration in its place, unless that is what it is,
 // and reports whether it did.
@@ -440,9 +459,9 @@ var (
 // The CNI that owns the file may write it at any time, into the file that is there, and
 // not in one step. So the file is read once it is all there (whole), and the new file and
 // the one in place change places in one step (replace): what was in place at that instant
-// is at hand under the other name. If it is not what was read, its owner wrote it in
-// between, or is writing it: it goes back to its place as it is, and the edit starts over
-// from what it holds then.
+// is at hand under the other name. If it is not the file that was read, as it was read,
+// its owner wrote it in between, or is writing it: it goes back to its place as it is, and
+// the edit starts over from what it holds then.
 //
 // What is left is the instant in which the owner has found the file by its name and not
 // yet emptied it: a write that begins right there goes into a file that was compared
@@ -450,6 +469,14 @@ var (
 // unless its own settings changed, and what it writes at its next start puts that right.
 func rewrite(file string, edit func([]byte) ([]byte, bool, error)) (bool, error) {
 	for round := 0; round < exchangeRounds; round++ {
+		// A name that leads elsewhere is neither read as if it were the file nor replaced
+		// by one: what the agent finds behind a link need not be what the host finds, and
+		// whoever made the link would go on writing where it leads.
+		if named, err := os.Lstat(file); err != nil {
+			return false, err
+		} else if !named.Mode().IsRegular() {
+			return false, errors.New("it is not a regular file (a link?): the agent cannot read it as the host does, and does not edit it in place")
+		}
 		conf, info, err := whole(file)
 		if err != nil {
 			return false, err
@@ -461,14 +488,7 @@ func rewrite(file string, edit func([]byte) ([]byte, bool, error)) (bool, error)
 		if len(out) > maxConf {
 			return false, fmt.Errorf("with the change it would be larger than %d bytes", maxConf)
 		}
-		// A name that leads elsewhere is not replaced by a file: whoever made the link
-		// would go on writing where it leads.
-		if named, err := os.Lstat(file); err != nil {
-			return false, err
-		} else if !named.Mode().IsRegular() {
-			return false, errors.New("it is not a regular file (a link?), and is not edited in place")
-		}
-		done, err := replace(file, conf, out, info)
+		done, err := replace(file, known{conf: conf, info: info, read: true}, out)
 		if err != nil || done {
 			return done, err
 		}
@@ -476,37 +496,86 @@ func rewrite(file string, edit func([]byte) ([]byte, bool, error)) (bool, error)
 	return false, errors.New("its owner wrote it each time it was about to be replaced")
 }
 
-// replace puts out in the place of a file that holds conf, and reports whether it did. It
-// did not if the file held something else by then: that file is back in its place, as its
-// owner has it. Nothing is deleted here that was not seen to hold exactly what is expected
-// in it: a file that holds something else stays, under the name the error gives.
-func replace(file string, conf, out []byte, like fs.FileInfo) (bool, error) {
-	tmp, err := stage(file, bytes.NewReader(out), like.Mode().Perm(), like)
+// known is a file as it was seen: which file, and what it held.
+type known struct {
+	conf []byte
+	info fs.FileInfo
+	read bool // whether it could be read: what could not be is not the same as anything
+}
+
+// see is what a name leads to now.
+func see(path string) known {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return known{info: info}
+	}
+	conf, _, err := readConf(path)
+	return known{conf: conf, info: info, read: err == nil}
+}
+
+// is reports whether a file is the very one that was seen before, untouched: the same file,
+// of the same mode and owner, last written at the same time, holding the same bytes.
+func (k known) is(now known) bool {
+	if !k.read || !now.read || !os.SameFile(k.info, now.info) || k.info.Mode() != now.info.Mode() || !k.info.ModTime().Equal(now.info.ModTime()) {
+		return false
+	}
+	was, ok := k.info.Sys().(*syscall.Stat_t)
+	is, also := now.info.Sys().(*syscall.Stat_t)
+	if ok != also || ok && (was.Uid != is.Uid || was.Gid != is.Gid) {
+		return false
+	}
+	return bytes.Equal(k.conf, now.conf)
+}
+
+// replace puts out in the place of a configuration that was read (was), and reports
+// whether it did. It did not if the file was written, changed or replaced since it was
+// read: then what is in its place is the file that was written last, as it is.
+//
+// The file with out and the one in place change places, and what came out is looked at. If
+// it is the file that was read, untouched, it is done with and deleted. Anything else was
+// written while it was in place, after all that is known here, which makes it the newest
+// there is: it goes back to its place in another exchange, and what comes out then is
+// looked at the same way. So nothing is deleted that is not exactly a file seen before and
+// done with: the configuration that was read, the edit, or a file that a newer one took
+// the place of.
+func replace(file string, was known, out []byte) (bool, error) {
+	tmp, made, err := stage(file, bytes.NewReader(out), was.info.Mode().Perm(), was.info)
 	if err != nil {
 		return false, err
 	}
+	// held is the file the next exchange is expected to take out, and placed the one it
+	// puts in. done: the edit is what is in place.
+	held, placed, done := was, known{conf: out, info: made, read: true}, true
 	beforeExchange()
-	if err := exchange(tmp, file); err != nil {
-		os.Remove(tmp)
-		return false, fmt.Errorf("putting it in place: %w", err)
+	for turn := 0; turn < returnRounds; turn++ {
+		if err := exchange(tmp, file); err != nil {
+			if turn == 0 {
+				os.Remove(tmp)
+				return false, fmt.Errorf("putting it in place: %w", err)
+			}
+			return false, keep(file, tmp, fmt.Errorf("it was written while it was being replaced, and could not be put back: %w", err))
+		}
+		// tmp is now the file that was in place, and placed is in its place.
+		got := see(tmp)
+		if held.is(got) {
+			os.Remove(tmp)
+			return done, nil
+		}
+		held, placed, done = placed, got, false
+		beforeReturn()
 	}
-	// tmp is now the file that was in place, and out is in its place.
-	if holds(tmp, conf) {
-		os.Remove(tmp)
-		return true, nil
+	return false, keep(file, tmp, errors.New("it was written each time it was put back in its place"))
+}
+
+// keep puts aside a file that was taken out of a configuration's place and may be the
+// newest there is, under a name nothing else here touches, and adds to an error where it
+// is.
+func keep(file, tmp string, err error) error {
+	kept := file + keptSuffix
+	if rerr := os.Rename(tmp, kept); rerr != nil {
+		kept = tmp
 	}
-	// Written since it was read, or being written: its owner's file goes back to where its
-	// owner has it, with whatever a writer that has it open still adds.
-	if err := exchange(tmp, file); err != nil {
-		return false, fmt.Errorf("its owner wrote it while it was being replaced, and its owner's file, now %s, could not be put back: %w", tmp, err)
-	}
-	// tmp is now what was in place in between: out, unless somebody put a file of their
-	// own there in that instant.
-	if holds(tmp, out) {
-		os.Remove(tmp)
-		return false, nil
-	}
-	return false, fmt.Errorf("it was replaced twice while it was being edited: what was in its place last is now %s", tmp)
+	return fmt.Errorf("%w: what was in its place and is not now is in %s", err, kept)
 }
 
 // holds reports whether a file holds exactly these bytes.
@@ -520,8 +589,9 @@ func holds(path string, want []byte) bool {
 // is one: a file that is none is being written, and is read again until it is one. On a
 // node that has just joined that is the usual way to find it: the file's appearing is
 // what the installer was waiting for. It is read twice, since a read that fell across a
-// write can hold the beginning of one text and the end of another, and does not do so
-// twice. A file that stays that way is left for the next look.
+// write can hold the beginning of one text and the end of another, and will hardly do so
+// twice the same way; what is put in place of such a read is taken back out by the check
+// after the exchange. A file that stays half written is left for the next look.
 func whole(path string) ([]byte, fs.FileInfo, error) {
 	deadline := time.Now().Add(settlePatience)
 	for {
@@ -554,17 +624,24 @@ func parse(conf []byte) (map[string]any, []any, error) {
 	return doc, plugins, nil
 }
 
-// isType reports whether an entry of a chain is the plugin of this name, the way the
-// runtime reads it: its JSON decoder takes the key in any case.
-func isType(plugin any, name string) bool {
+// typeOf is the plugin an entry of a chain names, the way the runtime reads it: its JSON
+// decoder takes the key in any case. An entry that says it under more than one key names
+// whichever the decoder comes to last, and no telling which here: clear is false.
+func typeOf(plugin any) (name string, clear bool) {
 	m, _ := plugin.(map[string]any)
+	keys := 0
 	for k, v := range m {
-		if t, ok := v.(string); ok && t == name && strings.EqualFold(k, "type") {
-			return true
+		if strings.EqualFold(k, "type") {
+			name, _ = v.(string)
+			keys++
 		}
 	}
-	return false
+	return name, keys <= 1
 }
+
+// errUnclear says an entry of a chain cannot be told from the plugin's, or from the VPC
+// CNI's: nothing is taken out of such a chain, and nothing put in.
+var errUnclear = errors.New("an entry of its chain has its type under more than one key, and may be any of them")
 
 func render(doc map[string]any) ([]byte, error) {
 	var out bytes.Buffer
@@ -587,10 +664,14 @@ func withPlugin(conf []byte, entry map[string]any) ([]byte, bool, error) {
 	mine, _ := entry["type"].(string)
 	aws, kept := false, make([]any, 0, len(plugins)+1)
 	for _, p := range plugins {
-		if isType(p, mine) {
+		name, clear := typeOf(p)
+		if !clear {
+			return nil, false, errUnclear
+		}
+		if name == mine {
 			continue
 		}
-		aws = aws || isType(p, awsType)
+		aws = aws || name == awsType
 		kept = append(kept, p)
 	}
 	if !aws {
@@ -613,7 +694,11 @@ func withoutPlugin(conf []byte) ([]byte, bool, error) {
 	}
 	kept := make([]any, 0, len(plugins))
 	for _, p := range plugins {
-		if !isType(p, Type) {
+		name, clear := typeOf(p)
+		if !clear {
+			return nil, false, errUnclear
+		}
+		if name != Type {
 			kept = append(kept, p)
 		}
 	}
@@ -626,7 +711,8 @@ func withoutPlugin(conf []byte) ([]byte, bool, error) {
 }
 
 // unchain takes the plugin's entry out of every chain of a directory that holds it, and
-// returns the files it was in. A chain that cannot be read may hold it: that is an error.
+// returns the files it was seen in, whoever took it out of them in the end: its owner may
+// have, in the same instant. A chain that cannot be read may hold it: that is an error.
 func unchain(confDir string) ([]string, error) {
 	entries, err := os.ReadDir(confDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -634,27 +720,64 @@ func unchain(confDir string) ([]string, error) {
 	}
 	var from []string
 	for _, e := range entries {
-		// Only a chain can hold it.
-		if e.IsDir() || filepath.Ext(e.Name()) != ".conflist" {
+		path := filepath.Join(confDir, e.Name())
+		if e.IsDir() {
+			// A network's plugins can be in files of their own, in a directory of the
+			// network's name beside its chain: the runtime reads those too.
+			if file, err := definedIn(path); err != nil {
+				return from, err
+			} else if file != "" {
+				return from, fmt.Errorf("%s names the plugin, in a place the agent puts nothing and takes nothing out of", file)
+			}
 			continue
 		}
-		file := filepath.Join(confDir, e.Name())
-		wrote, err := rewrite(file, withoutPlugin)
-		if wrote {
-			from = append(from, file)
+		// Otherwise only a chain can hold it.
+		if filepath.Ext(e.Name()) != ".conflist" {
+			continue
 		}
-		if errors.Is(err, os.ErrNotExist) {
-			// Gone since the directory was listed. A link that leads nowhere the agent can
-			// see is not gone: it may lead to a chain on the host.
-			if _, lerr := os.Lstat(file); errors.Is(lerr, os.ErrNotExist) {
-				continue
-			}
+		seen := false
+		_, err := rewrite(path, func(conf []byte) ([]byte, bool, error) {
+			out, changed, err := withoutPlugin(conf)
+			seen = seen || changed
+			return out, changed, err
+		})
+		if seen {
+			from = append(from, path)
 		}
-		if err != nil {
-			return from, fmt.Errorf("%s: %w", file, err)
+		// Gone since the directory was listed.
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return from, fmt.Errorf("%s: %w", path, err)
 		}
 	}
 	return from, nil
+}
+
+// definedIn returns a file of a directory that is a plugin's configuration by itself and
+// names this plugin: the runtime adds such files, from a directory of a network's name, to
+// the network's chain. One that cannot be read may be one.
+func definedIn(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".conf" {
+			continue
+		}
+		file := filepath.Join(dir, e.Name())
+		conf, _, err := readConf(file)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", file, err)
+		}
+		var plugin map[string]any
+		if err := json.Unmarshal(conf, &plugin); err != nil {
+			return "", fmt.Errorf("%s: %w", file, err)
+		}
+		if name, clear := typeOf(plugin); name == Type || !clear {
+			return file, nil
+		}
+	}
+	return "", nil
 }
 
 // Remove takes the plugin off a node: its entry out of every chain that holds it, then its
@@ -700,6 +823,11 @@ func Remove(ctx context.Context, binDir, confDir, runDir string, grace time.Dura
 		}
 		if ctx.Err() != nil {
 			return removed, errors.New("the plugin's binary stays: stopped before it could go")
+		}
+		// The chains are on disk as they are now before the binary goes: after a power cut,
+		// a chain with the entry must not be the one of the two that comes back.
+		if err := syncDir(confDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, fmt.Errorf("the plugin's binary stays: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return removed, err

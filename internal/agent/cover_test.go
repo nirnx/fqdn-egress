@@ -240,103 +240,112 @@ func TestCoverGoesByTheAddressTheCNIGave(t *testing.T) {
 		t.Errorf("with an address that cannot be read: %+v", resp)
 	}
 
-	// A sandbox that got an address and never came up, and after it one that did, made
-	// with nobody telling the agent: the API goes from the first address to the third.
-	// The CNI's word for the second makes nothing pass meanwhile, and is in nobody's way
-	// afterwards.
-	req.Address = "10.0.0.11"
-	within(t, 5*time.Second, answered(r, 300*time.Millisecond, req))
+	// The next sandbox is made with nobody telling the agent: another interface, which the
+	// host reaches by an address the API does not show yet. Nothing makes it pass for the
+	// pod's until the API does.
+	f.wires.plug("shop/web-1", 22)
 	f.wires.route("shop/web-1", "10.0.0.13")
 	if round() {
-		t.Error("the interface passes for the pod's though the host reaches neither of its addresses over it")
+		t.Error("an interface passes for the pod's though nothing says it is")
 	}
 	shows("10.0.0.13")
 	soon(t, "the pod's interface is found by the API's address", func() bool {
-		on, names := f.plane.has(21)
+		on, names := f.plane.has(22)
 		return on && names == 2
 	})
 }
 
-// The API's word for a pod's address and the CNI's: either finds the pod's interface, and
-// which of the two is the newer need not be known.
-func TestAnInterfaceIsFoundByEitherAddress(t *testing.T) {
+// An interface of the pod's name is the pod's by the address the API shows, by the address
+// the CNI has just given the pod's sandbox, or by the maps' record that the programs were
+// put on that very interface for that very pod. Nothing else makes it pass.
+func TestWhoseAnInterfaceIs(t *testing.T) {
 	f := setup(t)
 	at := func(addr string) *corev1.Pod {
 		p := pod("shop", "web-1", "u1", nil)
 		p.Status.PodIP = addr
 		return p
 	}
-	found := func(p *corev1.Pod) bool {
+	found := func(p *corev1.Pod, sandbox string) bool {
 		t.Helper()
+		var given netip.Addr
+		if sandbox != "" {
+			given = netip.MustParseAddr(sandbox)
+		}
 		f.a.mu.Lock()
 		defer f.a.mu.Unlock()
-		_, ok, err := f.a.find("shop/web-1", p)
+		_, ok, err := f.a.find(p, given)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ok
 	}
-	kept := func() bool {
-		f.a.mu.Lock()
-		defer f.a.mu.Unlock()
-		_, ok := f.a.given["shop/web-1"]
-		return ok
-	}
-	cni9 := netip.MustParseAddr("10.0.0.9")
 	f.wires.plug("shop/web-1", 21)
 	f.wires.route("shop/web-1", "10.0.0.9")
 
-	// The API is behind the CNI, whose word has not been heard.
-	if found(at("10.0.0.5")) {
+	// The API is behind the CNI: its word is the address of the sandbox before.
+	if found(at("10.0.0.5"), "") {
 		t.Error("an interface the host reaches by another address passes for the pod's")
 	}
-	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
-	if !found(at("10.0.0.5")) {
-		t.Error("with the API behind the CNI the interface is not found")
+	if !found(at("10.0.0.5"), "10.0.0.9") {
+		t.Error("not found by the address the CNI gave the sandbox")
 	}
-	// The API showed nothing when the CNI spoke, and then what it knew from before: its
-	// word can be the older of the two and come later.
-	f.a.Expect("shop/web-1", at(""), cni9)
-	if !found(at("")) || !found(at("10.0.0.5")) {
-		t.Error("an older word of the API's, come late, takes the pod's interface away")
+	if found(at("10.0.0.5"), "10.0.0.11") {
+		t.Error("found by an address of the CNI's that the host does not reach over it")
 	}
-	// Another pod of the name: the word was not about it.
+	// The API shows none, or the right one.
+	if !found(at(""), "") || !found(at("10.0.0.9"), "") {
+		t.Error("not found by what the API shows")
+	}
+
+	// Once the programs are on it for the pod, that is on record, and the record is what
+	// counts when the API's word is old: also when it comes late, after the question, and
+	// for the next agent, which was never told the CNI's.
+	f.plane.mu.Lock()
+	f.plane.owners[21] = ownerOf("u1")
+	f.plane.mu.Unlock()
+	if !found(at("10.0.0.5"), "") {
+		t.Error("not found by the maps' record")
+	}
 	other := at("10.0.0.5")
 	other.UID = "u2"
-	if found(other) || kept() {
-		t.Errorf("for another pod of the name: found %v, the word kept: %v", found(other), kept())
+	if found(other, "") {
+		t.Error("the record of one pod makes the interface pass for another of the name")
 	}
-	// The API has caught up.
-	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
-	if !found(at("10.0.0.9")) {
-		t.Error("with the API caught up the interface is not found")
-	}
-	// The CNI's word is the older: its sandbox never came up, and the next was made with
-	// nobody telling the agent and has the address the API shows.
-	f.wires.route("shop/web-1", "10.0.0.5")
-	if !found(at("10.0.0.5")) {
-		t.Error("the CNI's word for a sandbox that is gone keeps the pod's interface from being found")
-	}
-	// Neither leads to it.
+	// The pod's next sandbox is another interface: no record, and nothing else for it yet.
+	f.wires.plug("shop/web-1", 22)
 	f.wires.route("shop/web-1", "10.0.0.13")
-	if found(at("10.0.0.5")) {
-		t.Error("found by an address the host does not reach over it")
+	if found(at("10.0.0.5"), "") {
+		t.Error("the record of the interface before makes the next one pass")
 	}
-	if !found(at("10.0.0.13")) {
+	if !found(at("10.0.0.13"), "") {
 		t.Error("not found by the address the API shows now")
 	}
-	// What is no address is no word, and a pod that is gone takes the word along.
-	f.a.Expect("shop/web-1", at("10.0.0.5"), netip.Addr{})
-	if kept() {
-		t.Error("noted what is no address")
+}
+
+// What the agent before put on a pod's interface stays the pod's for the agent after it,
+// though the API still shows the address of the sandbox before: the answer the pod's
+// plugin got holds across the agent's restart.
+func TestTheNextAgentGoesByTheRecord(t *testing.T) {
+	f := setup(t)
+	f.a.SetPolicy(policyObject(t, webPolicy))
+	web := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	web.Status.PodIP = "10.0.0.5"
+	f.wires.plug("shop/web-1", 21)
+	f.wires.route("shop/web-1", "10.0.0.9")
+	if waiting, err := f.a.ReconcileSandbox("shop/web-1", web, netip.MustParseAddr("10.0.0.9")); waiting || err != nil {
+		t.Fatalf("with the CNI's word: waiting %v, error %v", waiting, err)
 	}
-	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
-	if _, err := f.a.Reconcile("shop/web-1", nil); err != nil {
+	f.want(21, true, 2)
+
+	next := New(quiet(), f.plane, f.wires, f.events, nil)
+	next.SetPolicy(policyObject(t, webPolicy))
+	if waiting, err := next.Reconcile("shop/web-1", web); waiting || err != nil {
+		t.Fatalf("the next agent: waiting %v, error %v", waiting, err)
+	}
+	if err := next.Sweep(map[string]bool{"shop/web-1": true}); err != nil {
 		t.Fatal(err)
 	}
-	if kept() {
-		t.Error("the word outlives the pod")
-	}
+	f.want(21, true, 2)
 }
 
 // The agent's own rounds, its sweeps and the answers to the plugin work on the same pods
@@ -497,12 +506,6 @@ func TestCoverDropsAQuestionThatWasWithdrawnMeanwhile(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no answer")
-	}
-	f.a.mu.Lock()
-	noted := len(f.a.given)
-	f.a.mu.Unlock()
-	if noted != 0 {
-		t.Error("the address of a question that was withdrawn was noted all the same")
 	}
 }
 

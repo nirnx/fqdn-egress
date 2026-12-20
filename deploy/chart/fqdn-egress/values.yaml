@@ -48,7 +48,7 @@ stalePoliciesAfter: 0s
 # node and adds it to the end of the AWS VPC CNI's chain. For every pod whose sandbox is
 # made, the plugin asks the agent and returns when the programs are on the pod's interface,
 # or when the agent says no policy selects the pod. The runtime starts no container before
-# that, so a pod the agent answers for in time (see timeout) never reads a DNS answer the
+# that, so a pod the agent vouches for in time (see timeout) never reads a DNS answer the
 # programs did not see, also while the agent is being restarted or upgraded: the pod waits
 # for the next one.
 #
@@ -70,10 +70,11 @@ cni:
   binDir: /opt/cni/bin
   confDir: /etc/cni/net.d
   runDir: /run/fqdn-egress
-  # The longest a pod's start waits for the agent, up to two minutes. A pod the agent did
-  # not vouch for in that time starts all the same, as it would without the plugin, and the
-  # agent says so in its log and counts it (fqdn_egress_cni_unanswered_total). An agent
-  # that has shown no sign of life for two minutes is given a second.
+  # The longest a pod's start waits for the agent: from 1s to 2m, and the agent does not
+  # start with anything else. A pod the agent did not vouch for in that time starts all the
+  # same, as it would without the plugin; the plugin leaves a note if it can, and the agent
+  # says so in its log and counts the notes it reads (fqdn_egress_cni_unanswered_total).
+  # An agent that has shown no sign of life for two minutes is given a second.
   timeout: 10s
 
 # The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.

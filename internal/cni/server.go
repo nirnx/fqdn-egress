@@ -26,6 +26,10 @@ func Listen(dir string) (net.Listener, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	// The sign of life before the socket: a plugin that finds somebody to ask must not have
+	// chosen how long it waits by a sign of life from before. If it cannot be given, Beat
+	// says so.
+	_ = Touch(filepath.Join(dir, AliveFile))
 	path := filepath.Join(dir, SocketFile)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -223,7 +227,7 @@ func Note(path string, m Missed) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -231,8 +235,15 @@ func Note(path string, m Missed) error {
 	if err := locked(f, notePatience); err != nil {
 		return err
 	}
-	if st, err := f.Stat(); err != nil || st.Size() > maxMissed {
+	st, err := f.Stat()
+	if err != nil || st.Size() >= maxMissed {
 		return fmt.Errorf("%s is full, or cannot be looked at: %v", path, err)
+	}
+	// A note that was cut short before its end would swallow this one: it gets its end.
+	if last := make([]byte, 1); st.Size() > 0 {
+		if _, err := f.ReadAt(last, st.Size()-1); err == nil && last[0] != '\n' {
+			line = append([]byte{'\n'}, line...)
+		}
 	}
 	_, err = f.Write(append(line, '\n'))
 	return err

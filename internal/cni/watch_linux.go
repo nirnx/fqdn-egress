@@ -58,7 +58,8 @@ func watch(dir string) (changes <-chan struct{}, stop func(), err error) {
 func over(events []byte) bool {
 	for len(events) >= unix.SizeofInotifyEvent {
 		mask := binary.NativeEndian.Uint32(events[4:8])
-		if mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF|unix.IN_UNMOUNT) != 0 {
+		// And when events were lost, one of those may have been among them.
+		if mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF|unix.IN_UNMOUNT|unix.IN_Q_OVERFLOW) != 0 {
 			return true
 		}
 		size := unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(events[12:16]))

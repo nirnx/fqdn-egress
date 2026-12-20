@@ -310,12 +310,7 @@ func runAgent(args []string) error {
 			runner.Wait()
 			return fmt.Errorf("the CNI plugin's socket: %w", err)
 		}
-		// Before anything can ask: a plugin gives an agent with no sign of life a moment
-		// and no more, and this one may need longer for its first look at the node.
 		alive := filepath.Join(*cniRun, cni.AliveFile)
-		if err := cni.Touch(alive); err != nil {
-			log.Warn("the agent's sign of life for the CNI plugin", "file", alive, "error", err)
-		}
 		plugin.Add(4)
 		go func() { defer plugin.Done(); cni.Serve(ctx, ln, runner.Cover, log) }()
 		go func() { defer plugin.Done(); cni.Beat(ctx, alive, 5*time.Second, log) }()

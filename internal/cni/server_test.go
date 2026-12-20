@@ -212,6 +212,28 @@ func TestAnAnswerThePluginDoesNotKnow(t *testing.T) {
 	}
 }
 
+// An agent that listens has given a sign of life first: a plugin that finds the socket and
+// goes by an old sign would give the agent a second where it is owed the whole timeout.
+func TestListeningIsASignOfLife(t *testing.T) {
+	dir := t.TempDir()
+	alive := filepath.Join(dir, AliveFile)
+	if err := Touch(alive); err != nil {
+		t.Fatal(err)
+	}
+	long := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(alive, long, long); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Listen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if !Alive(alive, time.Minute) {
+		t.Error("an agent listens and its sign of life is an hour old")
+	}
+}
+
 func TestSignOfLife(t *testing.T) {
 	path := filepath.Join(t.TempDir(), AliveFile)
 	if Alive(path, time.Hour) {
@@ -374,15 +396,21 @@ func TestNotesDoNotWaitForALockForEver(t *testing.T) {
 	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
+	// The plugin gives up after a tenth of a second, the agent after one: ten times that
+	// is no longer either's patience.
 	began := time.Now()
 	if err := Note(path, Missed{Namespace: "shop", Name: "web-2", Reason: "nobody answered"}); err == nil {
 		t.Error("a note was written past the lock")
 	}
+	if took := time.Since(began); took > 10*notePatience {
+		t.Errorf("the plugin waited %s for the lock", took)
+	}
+	began = time.Now()
 	if err := Drain(path, func([]Missed) { t.Error("notes were read past the lock") }); err == nil {
 		t.Error("the notes were cleared past the lock")
 	}
-	if took := time.Since(began); took > 30*time.Second {
-		t.Errorf("waited %s for the lock", took)
+	if took := time.Since(began); took > 10*drainPatience {
+		t.Errorf("the agent waited %s for the lock", took)
 	}
 	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -439,5 +467,12 @@ func TestWhatIsNoNoteIsPassedOver(t *testing.T) {
 	note("web-4")
 	if err := Drain(path, take); err != nil || len(names) != 4 || names[3] != "web-4" {
 		t.Errorf("after that: %q, %v", names, err)
+	}
+	// A note that was cut short before its end does not swallow the one after it.
+	note("web-5")
+	scribble(`{"namespace": "shop", "name": "web-6", "rea`)
+	note("web-7")
+	if err := Drain(path, take); err != nil || strings.Join(names[4:], " ") != "web-5 web-7" {
+		t.Errorf("after a note that was cut short: %q, %v", names, err)
 	}
 }

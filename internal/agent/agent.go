@@ -76,7 +76,6 @@ type Agent struct {
 	owners   map[int]string                       // interface index → the pod in state that has it
 	told     map[string]string                    // the last warning each pod got, by namespace/name
 	lost     map[string]lostPod                   // pods with rules and an address whose interface cannot be found
-	given    map[string]givenAddr                 // the address the CNI gave each pod's sandbox last
 	unsure   map[string]failedPod                 // pods whose last reconcile failed
 	usage    datapath.Usage
 	swept    time.Time
@@ -87,49 +86,42 @@ type Agent struct {
 }
 
 // lostPod is a pod without an interface, and since when.
-// givenAddr is the address the CNI gave a pod's sandbox, by its plugin's word.
-type givenAddr struct {
-	uid  types.UID
-	addr netip.Addr
-}
-
-// Expect notes the address the CNI gave a pod's sandbox that is being made. The API shows a
-// pod's address only once its sandbox is up, and for a pod whose sandbox is made again it
-// shows the address of the one before until then: going by that alone, the new interface
-// would not pass for the pod's.
-func (a *Agent) Expect(key string, pod *corev1.Pod, addr netip.Addr) {
-	addr = addr.Unmap()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !addr.Is4() {
-		delete(a.given, key)
-		return
-	}
-	a.given[key] = givenAddr{uid: pod.UID, addr: addr}
-}
-
-// find looks for a pod's interface: the one of the pod's name, over which the host reaches
-// the pod's address. That address is the API's or, where the API's does not lead there, the
-// one the CNI gave the pod last. Which of the two is the newer cannot be told (the API's
-// word for a pod can be older than the CNI's, and the next sandbox can be made with nobody
-// telling the agent), and need not be: a pod's interface has one name, so neither address
-// can make another interface pass for it. The CNI's word stays for as long as the pod.
+// find looks for a pod's interface: the one of the pod's name. That one is the pod's
+//
+//   - when the host reaches the address the API shows for the pod over it, or the API
+//     shows none;
+//   - when the host reaches over it the address the CNI has just given the pod's sandbox
+//     (sandbox): the API shows a sandbox's address only once the sandbox is up, and for a
+//     pod whose sandbox is made again it shows the address of the one before until then;
+//   - when the maps have it on record as this pod's: an agent put the programs on this
+//     very interface for this very pod, and the pod's next sandbox gets another one. That
+//     is what is left of the CNI's word once the question is answered, and what the next
+//     agent goes by.
+//
 // Called with a.mu held.
-func (a *Agent) find(key string, pod *corev1.Pod) (Link, bool, error) {
+func (a *Agent) find(pod *corev1.Pod, sandbox netip.Addr) (Link, bool, error) {
 	ip := podIP(pod)
 	link, ok, err := a.links.Find(pod.Namespace, pod.Name, ip)
-	if ok || err != nil {
+	if ok || err != nil || !ip.IsValid() {
 		return link, ok, err
 	}
-	given, known := a.given[key]
-	if known && given.uid != pod.UID {
-		delete(a.given, key)
-		known = false
+	if sandbox = sandbox.Unmap(); sandbox.Is4() && sandbox != ip {
+		if link, ok, err := a.links.Find(pod.Namespace, pod.Name, sandbox); ok || err != nil {
+			return link, ok, err
+		}
 	}
-	if !known || given.addr == ip {
+	link, ok, err = a.links.Find(pod.Namespace, pod.Name, netip.Addr{})
+	if !ok || err != nil {
+		return Link{}, false, err
+	}
+	owner, known, err := a.dp.Owner(uint32(link.Index))
+	if err != nil {
+		return Link{}, false, fmt.Errorf("reading whose interface %s is: %w", link.Name, err)
+	}
+	if !known || owner != ownerOf(pod.UID) {
 		return Link{}, false, nil
 	}
-	return a.links.Find(pod.Namespace, pod.Name, given.addr)
+	return link, true, nil
 }
 
 type lostPod struct {
@@ -158,7 +150,6 @@ func New(log *slog.Logger, dp Dataplane, links Links, events record.EventRecorde
 		owners:   map[int]string{},
 		told:     map[string]string{},
 		lost:     map[string]lostPod{},
-		given:    map[string]givenAddr{},
 		unsure:   map[string]failedPod{},
 
 		lostAfter: 30 * time.Second,
@@ -266,6 +257,12 @@ func ownerOf(uid types.UID) (id [16]byte) {
 // pod is gone. waiting reports a pod that has rules but no interface yet: the caller comes
 // back when an interface appears, or after a while.
 func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error) {
+	return a.ReconcileSandbox(key, pod, netip.Addr{})
+}
+
+// ReconcileSandbox is Reconcile for a pod whose sandbox is being made, with the address
+// the CNI has just given that sandbox.
+func (a *Agent) ReconcileSandbox(key string, pod *corev1.Pod, sandbox netip.Addr) (waiting bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	lost := false
@@ -299,7 +296,6 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 	}
 	if pod == nil {
 		delete(a.told, key)
-		delete(a.given, key)
 		return false, nil
 	}
 
@@ -321,7 +317,7 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 		return false, nil
 	}
 
-	link, ok, err := a.find(key, pod)
+	link, ok, err := a.find(pod, sandbox)
 	if err != nil {
 		// Nothing says the interface on record stopped being the pod's, so the rules of
 		// now go to it: a permission that was taken away does not wait for whatever

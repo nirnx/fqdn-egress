@@ -161,12 +161,12 @@ name**. It does not look at TLS or HTTP.
   NetworkPolicies, which refuse what only a name allows, until its first lookup after the
   programs are on. A client that does not try again fails. With the CNI plugin
   (`cni.enabled`) a pod's start waits for the programs, so this does not happen while the
-  plugin is in the node's CNI configuration and the agent answers it within `cni.timeout`:
-  see [Pods that start](#pods-that-start). That leaves a node that has just joined, for as
-  long as the agent does not have its plugin in place there: see
-  [Nodes that join](#nodes-that-join). Without the plugin the agent puts the
-  programs on a moment after the interface appears, and a pod can be faster, above all
-  while the agent is being restarted and on a node that has just joined.
+  plugin is in the node's CNI configuration and the agent vouches for the pod within
+  `cni.timeout`: see [Pods that start](#pods-that-start). That leaves a node that has
+  just joined, for as long as the agent does not have its plugin in place there: see
+  [Nodes that join](#nodes-that-join). Without the plugin the agent puts the programs on
+  a moment after the interface appears, and a pod can be faster, above all while the
+  agent is being restarted and on a node that has just joined.
 - A policy has to be there before the pods it selects. A pod that no policy selects when
   it starts is not held back for one that may come; when the policy comes, the pod gets
   its programs then, and what it looked up before that was not read.
@@ -268,10 +268,11 @@ waited for an agent to be there is not in it).
 - **When the agent does not vouch for the pod in that time**, the pod starts as it would
   without the plugin: its programs come when the agent does, and until then nothing is
   open to it by name. The plugin leaves a note, and the next agent says so in its log and
-  counts it (`fqdn_egress_cni_unanswered_total`). The notes are kept as well as a file on
-  the node allows, and a pod's start does not wait for them: a note is not left when the
-  file is in use for longer than a tenth of a second or holds a quarter of a megabyte,
-  and one can be counted twice when an agent stops while it reads them.
+  counts the notes it reads (`fqdn_egress_cni_unanswered_total`). The notes are kept as
+  well as a file on the node allows: leaving one can take a pod's start another tenth of
+  a second, a note is not left when the file is in use for longer than that or holds a
+  quarter of a megabyte, and one is counted twice when an agent stops while it reads them
+  or cannot clear the file.
 - **The plugin never refuses a pod.** An entry can outlive its agent (a rollback, an
   uninstall, an agent that cannot start), and one that refused would then keep every pod
   off the node. A pod that starts without its programs has no egress by name, which is
@@ -283,21 +284,38 @@ waited for an agent to be there is not in it).
   The agent watches the directory and puts the entry back at once; a pod whose sandbox is
   made in between gets its programs the way pods do without the plugin. The agent is not
   ready while its plugin was not in the configuration when it last looked (at every
-  change in the directory, and every five seconds besides), and says why. The agent does
-  not write into the file: it exchanges a file of its own with the one in place, reads
-  what it took out, and when that is not what it had read (the VPC CNI wrote it in
-  between, or is writing it), puts that file back as it is and starts again from what it
-  holds. What stays possible is a write of the VPC CNI's that begins in the very instant
-  of the exchange; the VPC CNI writes the file once each time it starts, and its next
-  start puts that right. The directory's file system has to be able to exchange two files
-  (`renameat2` with `RENAME_EXCHANGE`); where it cannot, the agent says so and is not
-  ready. A configuration that is a link to a file elsewhere is left alone, and the agent
-  says so.
+  change in the directory, and every five seconds besides), and says why.
+- **The agent does not write into the VPC CNI's file.** It exchanges a file of its own
+  with the one in place and looks at what it took out. If that is the very file it had
+  read, untouched (the same file, mode, owner, time and words), it is done. Anything else
+  was written in between, or is being written: that file goes back to its place as it
+  is, by another exchange, what comes out then is looked at the same way, and the edit
+  starts again from what is in place. So the agent deletes only a file it has seen before
+  and is done with, never one that somebody wrote since. Whoever writes six times in a
+  row in exactly those instants is not kept up with: the agent stops, leaves the file it
+  took out last beside the configuration as `<name>.fqdn-egress-kept`, which nothing
+  reads, and says so; one of the two holds the last words, and the agent's next look goes
+  by the one in place. What stays possible is a write that begins in the very instant of
+  an exchange, by a writer that has found the file and not yet emptied it; the VPC CNI
+  writes its file once each time it starts, and its next start puts that right. The
+  directory's file system has to be able to exchange two files (`renameat2` with
+  `RENAME_EXCHANGE`); where it cannot, the agent says so and is not ready. A
+  configuration that is a link is left alone, whatever the link leads to, and the agent
+  is not ready and says so: what a link leads to on the host is not what it leads to in
+  the agent's container.
 - **A sandbox that is made again** for a pod (its node restarted, its sandbox died) has a
   new address before the API shows it. The plugin passes on the address the VPC CNI gave,
-  and the agent finds the interface by that until the API has caught up.
+  and for that one question the agent takes the interface for the pod's by it. Once the
+  programs are on, the maps on the node record whose interface it is, and the agent goes
+  by that record until the API has caught up: also the next agent, so a pod that was
+  vouched for keeps its programs across an agent's restart.
 - **It follows the VPC CNI's plugin and no other.** The entry goes into the configuration
   the runtime uses (the first by name), and only if that is a chain with `aws-cni` in it.
+  If that is a chain of somebody else's with `aws-cni` in it, sorted before the VPC CNI's
+  own file, the entry goes there and stays until an agent takes it out: what is said here
+  about an entry that goes when the VPC CNI next starts holds for the VPC CNI's own file.
+  An entry that names its plugin under more than one spelling of `type` could be anything
+  to the runtime: a chain with one gets no entry and loses none.
 - **The agent needs no more privileges for it**, but it does write to the host: the three
   directories are mounted from the host (`cni.binDir`, `cni.confDir`, `cni.runDir`), and
   whoever can change the agent's pod can change what runs as a CNI plugin on every node.
@@ -310,7 +328,13 @@ waited for an agent to be there is not in it).
   long as that fails, and is ready only once both are gone: the rollout is over when the
   nodes are clean. The fifteen seconds are for a runtime that read the chain a moment
   before and is halfway through it; a sandbox that takes longer than that to get to this
-  plugin fails once, and the kubelet makes it again. Then `cni.remove` can go as well.
+  plugin fails once, and the kubelet makes it again. The binary stays, and the agent says
+  why, for as long as anything in the configuration directory may still name it: a chain
+  that cannot be read or is a link, an entry that could be anything, a plugin's file in a
+  network's own directory (`<confDir>/<network>/*.conf`, which the runtime reads too and
+  the agent never changes), an entry that came back while the fifteen seconds passed. A
+  plugin that was still at work for some pod then can leave its note behind in
+  `cni.runDir`. Then `cni.remove` can go as well.
   Keep the release's other values in that upgrade (`--reuse-values`): the agent has to
   look in the directories the plugin was put in. With `cni.enabled: false` alone the
   agent no longer mounts the directories and leaves what is on the node: an entry that
