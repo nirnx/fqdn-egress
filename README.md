@@ -211,8 +211,8 @@ The chart installs the CRD, a DaemonSet on every node and its RBAC. The agent ru
 host's network as root with the capabilities `BPF`, `NET_ADMIN` and `PERFMON`; it is not
 privileged, has a read-only root file system and mounts only the host's BPF file system.
 With `cni.enabled` it also mounts, and writes to, the host's directory of CNI plugins,
-the directory above the one of the CNI configurations (so that it sees that one being
-made or replaced) and a directory under `/run` that it shares with its plugin.
+the one of the CNI configurations and a directory under `/run` that it shares with its
+plugin.
 Every agent pod runs at the SELinux level `s0` (`securityContext.seLinuxOptions`): a map or
 program has the level of the process that pinned it, and on a host whose policy holds BPF
 objects to it (Bottlerocket) an agent pod with categories of its own could not open what
@@ -232,9 +232,8 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 | `flows.idle` | `15m` | How long a silent connection is remembered |
 | `stalePoliciesAfter` | `0s` (never) | How long policies that can no longer be read stay in force |
 | `cni.enabled` | `false` | The agent keeps a CNI plugin on every node, and a pod's start waits for the programs: see [Pods that start](#pods-that-start) |
-| `cni.timeout` | `10s` | The longest a pod's start waits for the agent |
-| `cni.failurePolicy` | `Ignore` | What becomes of a pod the agent did not vouch for in that time: `Ignore` lets it start, `Fail` has the kubelet try again |
-| `cni.remove` | `false` | With `cni.enabled: false`, for one rollout: every agent takes the plugin off its node. The way to turn the plugin off |
+| `cni.timeout` | `10s` | The longest a pod's start waits for the agent; after that the pod starts without the agent's word |
+| `cni.remove` | `false` | With `cni.enabled: false`, for one rollout: every agent takes the plugin off its node and is ready when it is off. The way to turn the plugin off |
 | `limits.*` | 16384 names, 65536 addresses, 65536 flows | Per node. Changing one replaces the maps: open connections end |
 | `port` | `9647` | Metrics and probes on the node's addresses; status for the node itself |
 
@@ -256,29 +255,38 @@ the AWS VPC CNI's plugins. The container runtime runs the chain for every pod wh
 sandbox it makes and starts no container before the last plugin has returned. This one
 changes nothing about the pod's network. It asks the agent on the node, over a socket in
 `/run/fqdn-egress`, and returns when the agent has put the programs on the pod's interface
-with the pod's rules, or says that no policy selects the pod. A pod waits a few
-milliseconds for that (`fqdn_egress_cni_request_seconds`).
+with the pod's rules, or says that no policy selects the pod. An agent that is there
+takes a few milliseconds over that (`fqdn_egress_cni_request_seconds`; the time a pod
+waited for an agent to be there is not in it).
 
 - **While the agent is away** (a restart, an upgrade), a pod's start waits for the next
   one, up to `cni.timeout`. The plugin stays in place when an agent stops, and an agent
   that stops in the middle of a question leaves the answer to the next.
 - **A policy has to be there before the pod.** The plugin holds a pod for the policies
   the agent knows when it is asked, not for one that may come.
-- **When the agent does not vouch for the pod in that time**, `cni.failurePolicy` decides.
-  `Ignore`: the pod starts as it would without the plugin, its programs come when the
-  agent does, and the agent says so in its log and counts it
-  (`fqdn_egress_cni_unanswered_total`). `Fail`: the sandbox is refused and the kubelet
-  tries again, so no pod on the pod network starts on a node whose agent does not answer;
-  the agent itself is on the host's network and is not held by it.
-- **An agent that is gone for good** does not slow pods down: with `Ignore`, the plugin
-  does not wait for an agent that has shown no sign of life for two minutes, nor ask one,
-  whether or not something still holds its socket.
+- **When the agent does not vouch for the pod in that time**, the pod starts as it would
+  without the plugin: its programs come when the agent does, and until then nothing is
+  open to it by name. The plugin leaves a note, and the next agent says so in its log and
+  counts it (`fqdn_egress_cni_unanswered_total`). The notes are kept as well as a file on
+  the node allows: one can be counted twice when an agent stops while it reads them, and
+  none is taken once a quarter of a megabyte waits.
+- **The plugin never refuses a pod.** An entry can outlive its agent (a rollback, an
+  uninstall, an agent that cannot start), and one that refused would then keep every pod
+  off the node. A pod that starts without its programs has no egress by name, which is
+  the closed side to fail on.
+- **An agent that is gone for good** does not slow pods down: once no agent has shown a
+  sign of life on the node for two minutes, the plugin asks once, waits a second at most
+  and lets the pod start. An agent that answers is asked whatever its sign of life says.
 - **The VPC CNI writes its configuration anew each time it starts**, without the entry.
   The agent watches the directory and puts the entry back at once; a pod whose sandbox is
   made in between gets its programs the way pods do without the plugin. The agent is not
-  ready while its plugin is not in the configuration, and says why. What the VPC CNI
-  writes while the agent is replacing the file is not lost: the agent sees it and writes
-  the file again from that.
+  ready while its plugin was not in the configuration when it last looked (at every
+  change in the directory, and every five seconds besides), and says why. What the VPC
+  CNI writes while the agent is replacing the file is not lost: the agent exchanges its
+  file with the one in place, reads what it took out, and starts again from that when it
+  is not what it had read. The directory's file system has to be able to exchange two
+  files (`renameat2` with `RENAME_EXCHANGE`); where it cannot, the agent says so and is
+  not ready.
 - **A sandbox that is made again** for a pod (its node restarted, its sandbox died) has a
   new address before the API shows it. The plugin passes on the address the VPC CNI gave,
   and the agent finds the interface by that until the API has caught up.
@@ -290,14 +298,15 @@ milliseconds for that (`fqdn_egress_cni_request_seconds`).
   On Bottlerocket the agent's SELinux level and type allow all of it as they are.
 - **Turning it off again is a step of its own**: upgrade with `cni.enabled: false` and
   `cni.remove: true`. Every agent then takes its entry out of its node's CNI configuration
-  when it starts, and the binary out of the plugin directory fifteen seconds later (a
-  runtime that read the chain a moment before may be halfway through it). When that has
-  rolled out, `cni.remove` can go as well. With `cni.enabled: false` alone the agent no
+  and the binary out of the plugin directory fifteen seconds later (a runtime that read
+  the chain a moment before may be halfway through it), tries again for as long as that
+  fails, and is ready only once both are gone: the rollout is over when the nodes are
+  clean. Then `cni.remove` can go as well. With `cni.enabled: false` alone the agent no
   longer mounts the directories and leaves what is on the node: an entry that asks for an
-  agent that no longer answers, until the VPC CNI next starts there. With `Ignore` such an
-  entry stops waiting after two minutes and leaves a note per pod that nobody reads;
-  **with `Fail` it refuses every pod on the node**, so with `Fail` never skip the step.
-  `cleanup` (see [Operate](#operate)) takes the plugin off too.
+  agent that no longer answers it, until the VPC CNI next starts there. Such an entry
+  holds each new pod for up to `cni.timeout` during the first two minutes and for a
+  second after that, and leaves a note per pod that nobody reads. `cleanup` (see
+  [Operate](#operate)) always takes the plugin off.
 
 ### Nodes that join
 
@@ -313,12 +322,12 @@ second, and reads the API as soon as one is answered; when it had to wait, `the 
 answers` in its log says for how long. After 15 seconds without an answer it reads the API
 anyway and leaves the waiting to the client.
 
-With the plugin, the agent puts the binary in place before it does anything else and
-waits for the VPC CNI to write its configuration: the entry is in it some milliseconds
-after that. The kubelet lets pods on the pod network start once it has seen a ready
-network, which it looks for every five seconds. A pod whose sandbox is made from then on
-waits for the agent's first round, for up to `cni.timeout`; what becomes of it after that
-is `cni.failurePolicy`'s to say.
+With the plugin, the agent puts the binary in place as soon as its programs are loaded
+and waits for the VPC CNI to write its configuration: the entry is in it some
+milliseconds after that. The kubelet lets pods on the pod network start once it has seen
+a ready network, which it looks for every five seconds. A pod whose sandbox is made from
+then on waits for the agent's first round, for up to `cni.timeout`, and starts without
+the agent's word after that.
 
 What stays open: the node counts as ready for pods when the VPC CNI has written its
 configuration, whether or not the agent runs yet. A pod whose sandbox is made on a new
@@ -353,18 +362,24 @@ connections passed, DNS answers seen, matched, unparsed, truncated, records of o
 names ignored, forged packets dropped), the maps' fill against their capacity, the number
 of pods covered and of pods that should be and are not, reconcile results, how long the
 policies have been unreadable, the time from a pod's interface appearing to the
-programs being on it, and with the CNI plugin whether it is in the node's CNI
-configuration, what the agent answered it, how long pods waited for that and how many
-started without the agent's word.
+programs being on it, and with the CNI plugin whether it was in the node's CNI
+configuration when the agent last looked, what the agent answered it, how long the agent
+took over each question and how many pods started without the agent's word.
 
-An agent's pod is ready once it has gone over every pod of its node and swept the maps
-with nothing failing, and with `cni.enabled` once its plugin is in the node's CNI
-configuration, so a rollout stops at a node where rules, programs or the plugin cannot be
-put in place. An agent that was given the wrong `vethPrefix` fails for every selected pod that
-has an address, and says which interface the pod's address is routed over. What an earlier
-agent left on the interface of a pod that cannot be reconciled stays as it was, programs
-and rules, until the pod can be reconciled or is gone: a failing agent takes nothing away
-from a pod that has a right to it, and changes to that pod's rules wait too. While a pod
+An agent's pod is ready from the first time it has gone over every pod of its node and
+swept the maps with nothing failing, so a rollout stops at a node where rules or programs
+cannot be put in place. It stays ready after that: what fails later is in the metrics and
+in `status`, and a selected pod whose interface is not there yet is waited for and does
+not count as failing. With `cni.enabled` the agent is also not ready while it did not see
+its plugin in the node's CNI configuration at its last look, and with `cni.remove` until
+the plugin is off the node. An agent that was given the wrong `vethPrefix` fails for
+every selected pod that has an address, and says which interface the pod's address is
+routed over. What an earlier agent left on the interface of a pod that cannot be
+reconciled stays as it was, programs and rules, until the pod can be reconciled or is
+gone: a failing agent takes nothing away from a pod that has a right to it. Changes to
+that pod's rules wait meanwhile, with one exception: where the agent itself has put the
+pod's rules on an interface and then cannot look the interface up, the rules of now go to
+the interface on record, so a permission that was taken away does not wait. While a pod
 fails, programs on interfaces the maps name no pod for are left alone as well (after an
 upgrade that replaced the maps there is no telling whose they are).
 
@@ -389,12 +404,12 @@ the plugin's binary.
 
 **Uninstalling** the chart leaves the programs on the interfaces and their maps in place
 until the nodes are replaced, and the CNI plugin in the nodes' CNI configuration until the
-VPC CNI next starts there. To remove them, first upgrade with `--set cleanup=true` (and
-the values the release has: with `cni.enabled` or `cni.remove`, the plugin is taken off
-first, its entry at once and its binary fifteen seconds later), which makes every node
-run `fqdn-egress cleanup`, wait for that rollout to finish (a pod is ready when its node
-is clean), then uninstall. A release with `cni.failurePolicy: Fail` must not be
-uninstalled without that step: the entry that stays would refuse every pod.
+VPC CNI next starts there. To remove them, first upgrade with `--set cleanup=true`, which
+makes every node run `fqdn-egress cleanup` (the plugin is taken off first, whatever
+`cni.*` says: its entry at once and its binary fifteen seconds later), wait for that
+rollout to finish (a pod is ready when its node is clean), then uninstall. An entry left
+behind by an uninstall without that step refuses no pod: it holds each new pod for a
+second and goes when the VPC CNI next starts on the node.
 
 ## What it costs
 

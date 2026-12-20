@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Handler answers one question. It returns before ctx ends, with Unknown if it has to.
@@ -20,14 +22,8 @@ type Handler func(ctx context.Context, req Request) Response
 
 // Listen makes the agent's socket in dir. One agent runs on a node, so a socket that is
 // already there is an earlier agent's and is replaced.
-//
-// The sign of life goes in first: the plugin asks nobody who has shown none for long, and
-// a socket is never there without one. Beat keeps it from then on.
 func Listen(dir string) (net.Listener, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := Touch(filepath.Join(dir, AliveFile)); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(dir, SocketFile)
@@ -195,12 +191,25 @@ type Missed struct {
 // The plugin stops taking notes at this size: nobody has read them for a long time.
 const maxMissed = 256 << 10
 
-// Note leaves a line for the agent about a pod that started without its word. The plugin
-// has no other place to say so: what it prints is read only when it fails.
-func Note(path string, m Missed) error {
-	if st, err := os.Stat(path); err == nil && st.Size() > maxMissed {
-		return fmt.Errorf("%s is full", path)
+// locked takes a file's lock for the time of a note: the plugin writes one with it held, and
+// the agent reads the notes and clears them with it held, so a note is in the file before
+// that or after it, whole. Neither side waits long for the other: a plugin holds a pod's
+// start, and what holds the lock may be a process that is going nowhere.
+func locked(f *os.File) error {
+	var err error
+	for try := 0; try < 50; try++ {
+		if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	return fmt.Errorf("locking %s: %w", f.Name(), err)
+}
+
+// Note leaves a line for the agent about a pod that started without its word. The plugin
+// has no other place to say so: what it prints is read only when it fails. A note that
+// cannot be left is not: the pod starts all the same.
+func Note(path string, m Missed) error {
 	line, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -209,46 +218,31 @@ func Note(path string, m Missed) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		f.Close()
+	defer f.Close()
+	if err := locked(f); err != nil {
 		return err
 	}
-	return f.Close()
+	if st, err := f.Stat(); err != nil || st.Size() > maxMissed {
+		return fmt.Errorf("%s is full, or cannot be looked at: %v", path, err)
+	}
+	_, err = f.Write(append(line, '\n'))
+	return err
 }
 
-// settle is how long a plugin that had the notes open when they were taken away has to
-// finish its line. It writes one line and closes.
-var settle = 50 * time.Millisecond
-
-// Drain returns the notes the plugin left and removes them: those an earlier Drain took
-// and did not get to read, then the ones since.
-func Drain(path string) ([]Missed, error) {
-	taken := path + ".read"
-	notes, err := readNotes(taken)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Rename(path, taken); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return notes, nil
-		}
-		return notes, err
-	}
-	time.Sleep(settle)
-	more, err := readNotes(taken)
-	return append(notes, more...), err
-}
-
-// readNotes reads a file of notes and removes it. No file is no notes.
-func readNotes(path string) ([]Missed, error) {
-	f, err := os.Open(path)
+// Drain hands take the notes the plugin left, and clears them once take has returned: a
+// note is taken at least once, and twice only if the agent stopped in between.
+func Drain(path string, take func([]Missed)) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
+	if err := locked(f); err != nil {
+		return err
+	}
 	var notes []Missed
 	lines := bufio.NewScanner(io.LimitReader(f, 2*maxMissed))
 	for lines.Scan() {
@@ -257,8 +251,11 @@ func readNotes(path string) ([]Missed, error) {
 			notes = append(notes, m)
 		}
 	}
-	if err := lines.Err(); err != nil {
-		return notes, err
+	// What cannot be read as notes is cleared with the rest: left there, it would be in the
+	// way of every note after it.
+	unread := lines.Err()
+	if len(notes) > 0 {
+		take(notes)
 	}
-	return notes, os.Remove(path)
+	return errors.Join(unread, f.Truncate(0))
 }

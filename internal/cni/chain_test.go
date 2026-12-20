@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -169,7 +168,7 @@ func TestInARuntimesHands(t *testing.T) {
 			}
 			q := asked[0]
 			mu.Unlock()
-			if q.Namespace != "shop" || q.Name != "web-1" || q.UID != "uid-of-web-1" || q.Interface != "eni0123456789a" || q.Sandbox != "sandbox-of-web-1" {
+			if q.Namespace != "shop" || q.Name != "web-1" || q.UID != "uid-of-web-1" || q.Interface != "eni0123456789a" || q.Address != "10.0.3.7" || q.Sandbox != "sandbox-of-web-1" {
 				t.Errorf("the agent was asked %+v", q)
 			}
 
@@ -198,20 +197,6 @@ func TestInARuntimesHands(t *testing.T) {
 	}
 }
 
-// What a kubelet shows for a pod that may not start: the plugin's own words.
-func TestARuntimeIsToldWhy(t *testing.T) {
-	n := newRuntimeNode(t, "0.4.0", map[string]string{"timeout": "300ms", "failurePolicy": "Fail"})
-	_, err := n.cni.AddNetworkList(context.Background(), n.list(), sandbox("web-1"))
-	if err == nil {
-		t.Fatal("the sandbox was made with no agent to vouch for the pod")
-	}
-	for _, part := range []string{`type="fqdn-egress"`, "failurePolicy Fail", "did not answer within 300ms"} {
-		if !strings.Contains(err.Error(), part) {
-			t.Errorf("the error does not say %q: %v", part, err)
-		}
-	}
-}
-
 // With nobody to ask, and nobody lately, pods start as they did before there was a plugin,
 // and at once. And once the plugin is taken off the node, the chain is the VPC CNI's again.
 func TestARuntimeWithoutAnAgent(t *testing.T) {
@@ -223,17 +208,21 @@ func TestARuntimeWithoutAnAgent(t *testing.T) {
 	if took := time.Since(began); took > 3*time.Second {
 		t.Errorf("the sandbox took %s", took)
 	}
-	notes, err := Drain(filepath.Join(n.run, MissedFile))
-	if err != nil || len(notes) != 1 || notes[0].Name != "web-1" {
+	var notes []Missed
+	if err := Drain(filepath.Join(n.run, MissedFile), func(m []Missed) { notes = m }); err != nil || len(notes) != 1 || notes[0].Name != "web-1" {
 		t.Errorf("notes %+v, %v", notes, err)
 	}
 
-	// A runtime that read the chain before the plugin left it still finds the binary.
+	// A runtime that read the chain before the plugin left it still finds the binary,
+	// for as long as the removal gives it.
 	old := n.list()
+	ctx, cancel := context.WithCancel(context.Background())
 	leaving := make(chan error, 1)
-	go func() { _, err := Remove(n.bin, n.conf, n.run, 700*time.Millisecond); leaving <- err }()
-	for len(n.list().Plugins) != 1 {
-		time.Sleep(5 * time.Millisecond)
+	go func() { _, err := Remove(ctx, n.bin, n.conf, n.run, time.Hour); leaving <- err }()
+	for deadline := time.Now().Add(10 * time.Second); len(n.list().Plugins) != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the entry stays in the chain")
+		}
 	}
 	if _, err := n.cni.AddNetworkList(context.Background(), old, sandbox("web-3")); err != nil {
 		t.Errorf("ADD through a chain read before the plugin left it: %v", err)
@@ -241,7 +230,9 @@ func TestARuntimeWithoutAnAgent(t *testing.T) {
 	if err := n.cni.DelNetworkList(context.Background(), old, sandbox("web-3")); err != nil {
 		t.Errorf("DEL through a chain read before the plugin left it: %v", err)
 	}
-	if err := <-leaving; err != nil {
+	cancel()
+	<-leaving
+	if _, err := Remove(context.Background(), n.bin, n.conf, n.run, 0); err != nil {
 		t.Fatal(err)
 	}
 	list := n.list()

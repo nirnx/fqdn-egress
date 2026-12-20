@@ -97,7 +97,7 @@ func (r *runner) cover(ctx context.Context, req cni.Request) cni.Response {
 		}
 		news := r.bell.wait()
 		var final bool
-		if resp, final = r.coverNow(key, req); final {
+		if resp, final = r.coverNow(ctx, key, req); final {
 			return resp
 		}
 		timer := time.NewTimer(pause)
@@ -114,17 +114,29 @@ func (r *runner) cover(ctx context.Context, req cni.Request) cni.Response {
 }
 
 // coverNow has one look. final is false while waiting may change the answer.
-func (r *runner) coverNow(key string, req cni.Request) (resp cni.Response, final bool) {
+func (r *runner) coverNow(ctx context.Context, key string, req cni.Request) (resp cni.Response, final bool) {
 	unknown := func(format string, args ...any) cni.Response {
 		return cni.Response{Result: cni.Unknown, Message: fmt.Sprintf(format, args...)}
+	}
+	// Two pods can follow each other under one name, and the one the agent knows may be
+	// the one before: a name alone does not say which pod is meant.
+	if req.UID == "" {
+		return unknown("the runtime did not say which pod of that name it means: it passed no K8S_POD_UID"), true
 	}
 	if !r.begun.Load() {
 		return unknown("the agent has not read the node's pods and the policies yet"), false
 	}
-	// The policies the agent holds do not change under this look, nor are they set aside
-	// or taken up again halfway: an agent that is between two sets of them would say that
-	// none selects the pod. And no other reconcile or sweep runs between the look at the
-	// pod and the answer.
+	// No other reconcile and no sweep runs between the look at the pod and the answer.
+	r.turn.Lock()
+	defer r.turn.Unlock()
+	// Its turn may have been long in coming. Nothing is done for a pod whose plugin has
+	// stopped waiting meanwhile: its sandbox may be on its way out already.
+	if ctx.Err() != nil {
+		return unknown("the question was withdrawn"), true
+	}
+	// And the policies the agent holds do not change under the look, nor are they set
+	// aside or taken up again halfway: an agent that is between two sets of them would say
+	// that none selects the pod.
 	r.polMu.Lock()
 	defer r.polMu.Unlock()
 	r.mu.Lock()
@@ -133,19 +145,7 @@ func (r *runner) coverNow(key string, req cni.Request) (resp cni.Response, final
 	if dropped {
 		return unknown("the policies cannot be read"), false
 	}
-	r.turn.Lock()
-	defer r.turn.Unlock()
-	// A runtime that does not say which pod it means by the name could mean the next one
-	// of that name: then only a pod that is not on its way out is taken for it.
-	mine := func(pod *corev1.Pod) bool {
-		if pod == nil {
-			return false
-		}
-		if req.UID == "" {
-			return pod.DeletionTimestamp == nil
-		}
-		return string(pod.UID) == req.UID
-	}
+	mine := func(pod *corev1.Pod) bool { return pod != nil && string(pod.UID) == req.UID }
 	// The kubelet and the agent hear of a pod from the same API. The agent is rarely the
 	// later of the two, but nothing says it cannot be.
 	obj, _, _ := r.pods.GetStore().GetByKey(key)
@@ -157,7 +157,7 @@ func (r *runner) coverNow(key string, req cni.Request) (resp cni.Response, final
 	// once the sandbox is up, which it is not before this is answered. The CNI's word for
 	// the address stands in until then.
 	if addr, err := netip.ParseAddr(req.Address); err == nil {
-		r.a.Expect(key, seen.UID, addr)
+		r.a.Expect(key, seen, addr)
 	}
 	pod, waiting, err := r.reconcileInTurn(key)
 	if !mine(pod) {
@@ -208,15 +208,14 @@ func (r *Runner) Missed(notes []cni.Missed) {
 }
 
 // NotReady says why the agent is not ready, or nothing when it is: every pod of the node
-// gone over once without an error, and, with the CNI plugin, the plugin in the node's CNI
-// configuration.
+// gone over once without an error, and the CNI plugin where the agent was told to have it.
 func (r *Runner) NotReady() string {
 	if !r.r.ready.Load() {
 		return "the node's pods have not all been gone over without an error yet"
 	}
-	if r.r.cfg.Installed != nil {
-		if ok, why := r.r.cfg.Installed(); !ok {
-			return "the CNI plugin is not in the node's CNI configuration: " + why
+	if r.r.cfg.Plugin != nil {
+		if ok, why := r.r.cfg.Plugin(); !ok {
+			return why
 		}
 	}
 	return ""

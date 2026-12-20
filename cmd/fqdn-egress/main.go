@@ -124,7 +124,6 @@ func runAgent(args []string) error {
 		cniRun     = fs.String("cni-run-dir", "/run/fqdn-egress", "a directory the agent and its CNI plugin share: the same directory of the host, under the same path, for both")
 		cniPlugin  = fs.String("cni-plugin", "/usr/local/bin/fqdn-egress-cni", "the CNI plugin's binary, which the agent copies to the host")
 		cniTimeout = fs.Duration("cni-timeout", 10*time.Second, "the longest a pod's start waits for the agent")
-		cniFailure = fs.String("cni-failure-policy", "Ignore", "what becomes of a pod when the agent did not give its word in that time: Ignore lets it start, Fail makes the kubelet try again")
 		cniRemove  = fs.Bool("cni-remove", false, "with -cni-bin-dir and -cni-conf-dir: take the CNI plugin off the node instead of keeping it there, for an agent that goes on without it")
 		resolvers  list
 		denied     list
@@ -186,9 +185,6 @@ func runAgent(args []string) error {
 		}
 		if *cniTimeout < time.Second || *cniTimeout > 2*time.Minute {
 			return fmt.Errorf("-cni-timeout is %s: it must be between a second and two minutes", *cniTimeout)
-		}
-		if *cniFailure != "Ignore" && *cniFailure != "Fail" {
-			return fmt.Errorf("-cni-failure-policy %q is neither Ignore nor Fail", *cniFailure)
 		}
 	}
 	if *maxNames < 1 || *maxAddresses < 1 || *maxFlows < 1 || *maxNames > 1<<24 || *maxAddresses > 1<<24 || *maxFlows > 1<<24 {
@@ -268,36 +264,42 @@ func runAgent(args []string) error {
 		NodeName: *nodeName, Resync: *resync, StaleAfter: *staleAfter, Kube: kube, Dynamic: dyn, Watcher: links, Log: log,
 		Reach: reach,
 	}
-	var installer *cni.Installer
-	if withPlugin {
+	var (
+		installer *cni.Installer
+		remover   *cni.Remover
+	)
+	switch {
+	case withPlugin:
 		installer = &cni.Installer{
 			BinDir: *cniBin, ConfDir: *cniConf, Plugin: *cniPlugin, Log: log,
-			Entry: map[string]string{"dir": *cniRun, "timeout": cniTimeout.String(), "failurePolicy": *cniFailure},
+			Entry: map[string]string{"dir": *cniRun, "timeout": cniTimeout.String()},
 		}
-		run.Installed = installer.Installed
+		run.Plugin = func() (bool, string) {
+			ok, why := installer.Installed()
+			return ok, "the CNI plugin is not in the node's CNI configuration: " + why
+		}
 		metrics.WatchPlugin(installer.Installed)
+	case *cniRemove:
+		// An agent that was told to do without the plugin takes it off its node, and is
+		// not ready until it is off: a rollout that has finished means every node is
+		// without it.
+		remover = &cni.Remover{BinDir: *cniBin, ConfDir: *cniConf, RunDir: *cniRun, Grace: pluginGrace, Log: log}
+		run.Plugin = func() (bool, string) {
+			ok, why := remover.Removed()
+			return ok, "the CNI plugin is not off the node yet: " + why
+		}
 	}
 	runner, err := agent.Start(ctx, a, run)
 	if err != nil {
 		return err
 	}
-	if *cniRemove {
-		// An agent that was told to do without the plugin takes it off its node: an entry
-		// that stayed would hold every pod's start for an agent that no longer answers it,
-		// and with the failure policy Fail would hold it for good.
-		go func() {
-			removed, err := cni.Remove(*cniBin, *cniConf, *cniRun, pluginGrace)
-			for _, what := range removed {
-				log.Info("took the CNI plugin off the node", "removed", what)
-			}
-			if err != nil {
-				log.Error("taking the CNI plugin off the node", "error", err)
-			}
-		}()
-	}
 	// The plugin's side: what answers it works on the maps, so it is waited for like the
 	// runner before they are closed.
 	var plugin sync.WaitGroup
+	if remover != nil {
+		plugin.Add(1)
+		go func() { defer plugin.Done(); remover.Run(ctx) }()
+	}
 	if withPlugin {
 		// The socket and the sign of life come before the plugin's place in the chain: a
 		// plugin that is asked for a pod finds an agent to wait for, even one that has
@@ -320,11 +322,9 @@ func runAgent(args []string) error {
 			ticker := time.NewTicker(*resync)
 			defer ticker.Stop()
 			for {
-				notes, err := cni.Drain(missed)
-				if err != nil {
+				if err := cni.Drain(missed, runner.Missed); err != nil {
 					log.Warn("reading the CNI plugin's notes", "file", missed, "error", err)
 				}
-				runner.Missed(notes)
 				select {
 				case <-ctx.Done():
 					return
@@ -501,7 +501,7 @@ func runCleanup(args []string) error {
 		if *cniBin == "" || *cniConf == "" {
 			return errors.New("-cni-bin-dir and -cni-conf-dir go together")
 		}
-		removed, err := cni.Remove(*cniBin, *cniConf, *cniRun, pluginGrace)
+		removed, err := cni.Remove(ctx, *cniBin, *cniConf, *cniRun, pluginGrace)
 		for _, what := range removed {
 			fmt.Println("removed", what)
 		}

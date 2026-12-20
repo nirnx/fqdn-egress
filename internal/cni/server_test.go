@@ -2,13 +2,17 @@ package cni
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // serving starts an agent's side in a new directory and returns the directory and what
@@ -44,10 +48,6 @@ func TestAskAndAnswer(t *testing.T) {
 	})
 	if info, err := os.Stat(filepath.Join(dir, SocketFile)); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("the socket: %v, mode %v", err, info.Mode().Perm())
-	}
-	// Whoever listens has shown a sign of life: the plugin asks nobody who has shown none.
-	if !Alive(filepath.Join(dir, AliveFile), time.Minute) {
-		t.Error("an agent listens and has left no sign of life")
 	}
 	resp, err := ask(t, dir, 5*time.Second, Request{Namespace: "shop", Name: "web-1", UID: "u1", Interface: "eni0123456789a", Address: "10.0.3.7", Sandbox: "abc"})
 	if err != nil {
@@ -217,36 +217,47 @@ func TestSignOfLife(t *testing.T) {
 	if Alive(path, time.Hour) {
 		t.Error("alive with no sign of it")
 	}
+	long := time.Now().Add(-time.Hour)
+	// backdate sets the file's time back once the file is there.
+	backdate := func() {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); os.Chtimes(path, long, long) != nil; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("a running agent leaves no sign of life")
+			}
+		}
+	}
+	alive := func(what string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !Alive(path, time.Minute); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+
+	// While it runs, the file's time is brought to now again and again.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { Beat(ctx, path, 20*time.Millisecond, quiet()); close(done) }()
-	// The file's time is set back, and a running agent brings it to now again.
-	long := time.Now().Add(-time.Hour)
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if err := os.Chtimes(path, long, long); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("a running agent leaves no sign of life")
-		}
-	}
-	for deadline := time.Now().Add(10 * time.Second); !Alive(path, time.Minute); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("a running agent does not count as alive")
-		}
-	}
-	// As it stops it says once more that it was there: the plugin waits for the next one.
+	backdate()
+	alive("a running agent does not count as alive")
 	cancel()
 	<-done
-	if err := os.Chtimes(path, long, long); err != nil {
-		t.Fatal(err)
-	}
-	if Alive(path, time.Minute) {
-		t.Error("an agent that stopped an hour ago still counts as alive")
-	}
+
+	// And once more as it stops: the plugin waits for the agent that comes next. Here
+	// nothing else brings the time to now after the first beat.
+	backdate()
 	ctx, cancel = context.WithCancel(context.Background())
+	done = make(chan struct{})
+	go func() { Beat(ctx, path, time.Hour, quiet()); close(done) }()
+	alive("an agent that has just started does not count as alive")
+	backdate()
+	if Alive(path, time.Minute) {
+		t.Fatal("an agent that showed no sign of life for an hour counts as alive")
+	}
 	cancel()
-	Beat(ctx, path, time.Hour, quiet())
+	<-done
 	if !Alive(path, time.Minute) {
 		t.Error("an agent that has just stopped counts as long gone")
 	}
@@ -254,7 +265,9 @@ func TestSignOfLife(t *testing.T) {
 
 func TestNotes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), MissedFile)
-	if notes, err := Drain(path); err != nil || notes != nil {
+	var notes []Missed
+	take := func(m []Missed) { notes = append(notes, m...) }
+	if err := Drain(path, take); err != nil || notes != nil {
 		t.Errorf("with no notes: %v, %v", notes, err)
 	}
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -263,45 +276,14 @@ func TestNotes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	notes, err := Drain(path)
-	if err != nil || len(notes) != 2 {
+	if err := Drain(path, take); err != nil || len(notes) != 2 {
 		t.Fatalf("notes %v, %v", notes, err)
 	}
 	if n := notes[1]; n.Name != "web-2" || n.Namespace != "shop" || n.UID != "u-web-2" || n.Reason != "nobody answered" || !n.Time.Equal(at) {
 		t.Errorf("a note came back as %+v", n)
 	}
-	if notes, _ := Drain(path); len(notes) != 0 {
-		t.Errorf("%d notes were read twice", len(notes))
-	}
-	// Notes an agent took and did not get to read, because it stopped: the next one
-	// reads them, before the ones since.
-	if err := Note(path, Missed{Time: at, Namespace: "shop", Name: "web-4", Reason: "nobody answered"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path, path+".read"); err != nil {
-		t.Fatal(err)
-	}
-	if err := Note(path, Missed{Time: at, Namespace: "shop", Name: "web-5", Reason: "nobody answered"}); err != nil {
-		t.Fatal(err)
-	}
-	if notes, err := Drain(path); err != nil || len(notes) != 2 || notes[0].Name != "web-4" || notes[1].Name != "web-5" {
-		t.Errorf("notes %+v, %v", notes, err)
-	}
-	// A plugin that had the notes open when they were taken finishes its line.
-	if err := Note(path, Missed{Time: at, Namespace: "shop", Name: "web-6", Reason: "nobody answered"}); err != nil {
-		t.Fatal(err)
-	}
-	late, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		defer late.Close()
-		time.Sleep(settle / 2)
-		_, _ = late.WriteString(`{"time":"2026-01-02T03:04:05Z","namespace":"shop","name":"web-7","reason":"nobody answered"}` + "\n")
-	}()
-	if notes, err := Drain(path); err != nil || len(notes) != 2 || notes[1].Name != "web-7" {
-		t.Errorf("notes %+v, %v", notes, err)
+	if err := Drain(path, take); err != nil || len(notes) != 2 {
+		t.Errorf("notes were read twice: %v, %v", notes, err)
 	}
 	// Nobody reads them: the plugin stops writing.
 	if err := os.WriteFile(path, make([]byte, maxMissed+1), 0o600); err != nil {
@@ -309,5 +291,132 @@ func TestNotes(t *testing.T) {
 	}
 	if err := Note(path, Missed{Name: "web-3"}); err == nil {
 		t.Error("a note was added to a file nobody has read for long")
+	}
+}
+
+// Plugins of many pods leave notes while the agent reads them: every note is read, and
+// once.
+func TestNotesAreNeitherLostNorDoubled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), MissedFile)
+	const writers, each = 8, 50
+	var (
+		mu   sync.Mutex
+		seen = map[string]int{}
+	)
+	take := func(notes []Missed) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, n := range notes {
+			seen[n.Name]++
+		}
+	}
+	stop, drained := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(drained)
+		for {
+			if err := Drain(path, take); err != nil {
+				t.Error(err)
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	var writing sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		writing.Add(1)
+		go func() {
+			defer writing.Done()
+			for i := 0; i < each; i++ {
+				if err := Note(path, Missed{Namespace: "shop", Name: fmt.Sprintf("web-%d-%d", w, i), Reason: "nobody answered"}); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	writing.Wait()
+	close(stop)
+	<-drained
+	if err := Drain(path, take); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != writers*each {
+		t.Errorf("%d of %d notes were read", len(seen), writers*each)
+	}
+	for name, times := range seen {
+		if times != 1 {
+			t.Errorf("%s was read %d times", name, times)
+		}
+	}
+}
+
+// What holds the notes' lock may be a process that is going nowhere. Neither the plugin,
+// which holds a pod's start, nor the agent waits for it for long.
+func TestNotesDoNotWaitForALockForEver(t *testing.T) {
+	path := filepath.Join(t.TempDir(), MissedFile)
+	if err := Note(path, Missed{Namespace: "shop", Name: "web-1", Reason: "nobody answered"}); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if err := Note(path, Missed{Namespace: "shop", Name: "web-2", Reason: "nobody answered"}); err == nil {
+		t.Error("a note was written past the lock")
+	}
+	if err := Drain(path, func([]Missed) { t.Error("notes were read past the lock") }); err == nil {
+		t.Error("the notes were cleared past the lock")
+	}
+	if took := time.Since(began); took > 30*time.Second {
+		t.Errorf("waited %s for the lock", took)
+	}
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	var notes []Missed
+	if err := Drain(path, func(m []Missed) { notes = m }); err != nil || len(notes) != 1 || notes[0].Name != "web-1" {
+		t.Errorf("once the lock is free: %+v, %v", notes, err)
+	}
+}
+
+// A file of notes that cannot be read to its end (a line with no end, as when something
+// else wrote there) is cleared all the same: left as it is, it would be in the way of every
+// note after it, and the plugin would stop writing when it is full.
+func TestNotesThatCannotBeReadAreCleared(t *testing.T) {
+	path := filepath.Join(t.TempDir(), MissedFile)
+	if err := Note(path, Missed{Namespace: "shop", Name: "web-1", Reason: "nobody answered"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Repeat("x", 100<<10)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	var notes []Missed
+	take := func(m []Missed) { notes = append(notes, m...) }
+	if err := Drain(path, take); err == nil {
+		t.Error("a line without an end passed for notes")
+	}
+	if len(notes) != 1 || notes[0].Name != "web-1" {
+		t.Errorf("the note before it came back as %+v", notes)
+	}
+	if st, err := os.Stat(path); err != nil || st.Size() != 0 {
+		t.Errorf("the file was not cleared: %v, %v", st, err)
+	}
+	if err := Note(path, Missed{Namespace: "shop", Name: "web-2", Reason: "nobody answered"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Drain(path, take); err != nil || len(notes) != 2 || notes[1].Name != "web-2" {
+		t.Errorf("after that: %+v, %v", notes, err)
 	}
 }

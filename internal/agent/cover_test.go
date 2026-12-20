@@ -53,6 +53,17 @@ func question(name, uid string) cni.Request {
 	return cni.Request{Namespace: "shop", Name: name, UID: uid}
 }
 
+// looked waits until an answer has had a look, found nothing to say yet, and waits to be
+// told: what happens after that is not found by its first look.
+func looked(t *testing.T, r *Runner) {
+	t.Helper()
+	soon(t, "an answer waits to be told", func() bool {
+		r.r.bell.mu.Lock()
+		defer r.r.bell.mu.Unlock()
+		return r.r.bell.ch != nil
+	})
+}
+
 // answered asks in the background and returns where the answer arrives.
 func answered(r *Runner, wait time.Duration, req cni.Request) <-chan cni.Response {
 	out := make(chan cni.Response, 1)
@@ -114,7 +125,8 @@ func TestCoverWaitsForThePod(t *testing.T) {
 	f.wires.plug("shop/web-2", 13)
 
 	answer := answered(r, 30*time.Second, question("web-2", "u3"))
-	notYet(t, 200*time.Millisecond, answer)
+	looked(t, r)
+	notYet(t, 100*time.Millisecond, answer)
 	if _, err := kube.CoreV1().Pods("shop").Create(context.Background(), pod("shop", "web-2", "u3", map[string]string{"app": "web"}), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -206,11 +218,12 @@ func TestCoverGoesByTheAddressTheCNIGave(t *testing.T) {
 	if _, err := kube.CoreV1().Pods("shop").Update(ctx, withAddress("10.0.0.9"), metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	soon(t, "the CNI's word is put away", func() bool {
+	noted := func() bool {
 		f.a.mu.Lock()
 		defer f.a.mu.Unlock()
-		return len(f.a.expected) == 0
-	})
+		return len(f.a.expected) != 0
+	}
+	soon(t, "the CNI's word is put away", func() bool { return !noted() })
 	f.want(21, true, 2)
 
 	// An address that is none is none.
@@ -218,6 +231,24 @@ func TestCoverGoesByTheAddressTheCNIGave(t *testing.T) {
 	if resp := within(t, 5*time.Second, answered(r, 5*time.Second, req)); resp.Result != cni.Covered {
 		t.Errorf("with an address that cannot be read: %+v", resp)
 	}
+
+	// A sandbox that got an address and never came up, and after it one that did, made
+	// while the plugin was not in the chain: the API goes from the first address to the
+	// third, and that is what counts, not what the CNI said in between.
+	req.Address = "10.0.0.11"
+	within(t, 5*time.Second, answered(r, 300*time.Millisecond, req))
+	if !noted() {
+		t.Fatal("the CNI's word was not noted")
+	}
+	f.wires.route("shop/web-1", "10.0.0.13")
+	if _, err := kube.CoreV1().Pods("shop").Update(ctx, withAddress("10.0.0.13"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	soon(t, "the API's newer word puts the CNI's away", func() bool { return !noted() })
+	soon(t, "the pod's interface is found by the API's address", func() bool {
+		on, names := f.plane.has(21)
+		return on && names == 2 && f.wires.askedBy("shop/web-1") == netip.MustParseAddr("10.0.0.13")
+	})
 }
 
 func TestTheCNIsAddressStandsInForTheAPIs(t *testing.T) {
@@ -241,16 +272,18 @@ func TestTheCNIsAddressStandsInForTheAPIs(t *testing.T) {
 		_, ok := f.a.expected["shop/web-1"]
 		return ok
 	}
+	cni9 := netip.MustParseAddr("10.0.0.9")
 	if got := of(at("10.0.0.5")); got != "10.0.0.5" {
 		t.Errorf("with no word of the CNI: %q", got)
 	}
-	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	// The API is behind the CNI: its word is the old sandbox's.
+	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
 	if got := of(at("10.0.0.5")); got != "10.0.0.9" || !kept() {
 		t.Errorf("with the API behind the CNI: %q", got)
 	}
-	// A pod with no address yet is found by its interface's name, as without the plugin.
-	if got := of(at("")); got != "" || !kept() {
-		t.Errorf("a pod the API shows no address for: %q", got)
+	// For as long as it is: no clock ends that.
+	if got := of(at("10.0.0.5")); got != "10.0.0.9" || !kept() {
+		t.Errorf("a second time: %q", got)
 	}
 	// Another pod of the name: the word was not about it.
 	other := at("10.0.0.5")
@@ -259,22 +292,33 @@ func TestTheCNIsAddressStandsInForTheAPIs(t *testing.T) {
 		t.Errorf("for another pod of the name: %q, the word kept: %v", got, kept())
 	}
 	// The API has caught up.
-	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
 	if got := of(at("10.0.0.9")); got != "10.0.0.9" || kept() {
 		t.Errorf("with the API caught up: %q, the word kept: %v", got, kept())
 	}
-	// A sandbox that never came up: its address is not gone by for ever.
-	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
-	f.a.mu.Lock()
-	old := f.a.expected["shop/web-1"]
-	old.at = time.Now().Add(-2 * expectFor)
-	f.a.expected["shop/web-1"] = old
-	f.a.mu.Unlock()
-	if got := of(at("10.0.0.5")); got != "10.0.0.5" || kept() {
-		t.Errorf("long after the CNI's word: %q, the word kept: %v", got, kept())
+	// The API shows a third address: newer than what the CNI said.
+	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
+	if got := of(at("10.0.0.13")); got != "10.0.0.13" || kept() {
+		t.Errorf("with the API ahead of the CNI's word: %q, the word kept: %v", got, kept())
 	}
-	// A pod that is gone takes the word along.
-	f.a.Expect("shop/web-1", "u1", netip.MustParseAddr("10.0.0.9"))
+	// Nothing to note: a pod the API shows no address for is found by its interface's
+	// name, and one whose address the API has already needs no word.
+	for _, api := range []string{"", "10.0.0.9"} {
+		f.a.Expect("shop/web-1", at(api), cni9)
+		if kept() {
+			t.Errorf("noted for a pod the API shows %q for", api)
+		}
+	}
+	// A pod that is gone takes the word along, and so does one that no policy selects any
+	// more once the API has moved on.
+	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
+	if _, err := f.a.Reconcile("shop/web-1", at("10.0.0.13")); err != nil {
+		t.Fatal(err)
+	}
+	if kept() {
+		t.Error("the word outlives the API's next for a pod no policy selects")
+	}
+	f.a.Expect("shop/web-1", at("10.0.0.5"), cni9)
 	if _, err := f.a.Reconcile("shop/web-1", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +430,52 @@ func TestCoverWaitsItsTurn(t *testing.T) {
 	soon(t, "the pod is gone over once it is its turn", func() bool { on, names := f.plane.has(11); return !on && names == 0 })
 }
 
+// A name does not say which pod is meant when two follow each other under it, and the one
+// the agent knows may be the one before: nothing is vouched for by name alone.
+func TestCoverNeedsToKnowWhichPod(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	r, _ := node(t, f, nil)
+	began := time.Now()
+	resp := within(t, 5*time.Second, answered(r, 30*time.Second, question("web-1", "")))
+	if resp.Result != cni.Unknown || !strings.Contains(resp.Message, "K8S_POD_UID") {
+		t.Errorf("answer %+v", resp)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("waited %s for what waiting does not change", took)
+	}
+}
+
+// A question whose plugin stopped waiting while it waited its turn does nothing any more:
+// the sandbox it was about may be on its way out.
+func TestCoverDropsAQuestionThatWasWithdrawnMeanwhile(t *testing.T) {
+	f := setup(t)
+	f.wires.plug("shop/web-1", 11)
+	r, kube := node(t, f, nil)
+	p := pod("shop", "web-1", "u1", map[string]string{"app": "web"})
+	p.Status.PodIP = "10.0.0.5"
+	if _, err := kube.CoreV1().Pods("shop").Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	soon(t, "the agent goes by the API's address", func() bool { return f.wires.askedBy("shop/web-1") == netip.MustParseAddr("10.0.0.5") })
+
+	r.r.turn.Lock()
+	req := question("web-1", "u1")
+	req.Address = "10.0.0.9"
+	answer := answered(r, 100*time.Millisecond, req)
+	time.Sleep(400 * time.Millisecond)
+	r.r.turn.Unlock()
+	if resp := within(t, 5*time.Second, answer); resp.Result != cni.Unknown || !strings.Contains(resp.Message, "withdrawn") {
+		t.Errorf("answer %+v", resp)
+	}
+	f.a.mu.Lock()
+	noted := len(f.a.expected)
+	f.a.mu.Unlock()
+	if noted != 0 {
+		t.Error("the address of a question that was withdrawn was noted all the same")
+	}
+}
+
 // While the policies are set aside and taken up again, a pod they select is never said to
 // be selected by none: the agent says it cannot say, and the pod waits.
 func TestCoverWhileThePoliciesComeAndGo(t *testing.T) {
@@ -422,12 +512,18 @@ func TestCoverWhileThePoliciesComeAndGo(t *testing.T) {
 			}
 		}()
 	}
-	for round := 0; round < 200; round++ {
+	// For as long as it takes for answers to be given in between: a loop that is done
+	// before anybody asked shows nothing.
+	began := time.Now()
+	for round := 0; round < 200 || covered.Load() < 50; round++ {
 		r.r.setAside("the test sets the policies aside")
 		r.r.polMu.Lock()
 		r.r.restore()
 		r.r.polMu.Unlock()
 		r.r.enqueueAll()
+		if time.Since(began) > 30*time.Second {
+			t.Fatalf("%d answers in 30s of policies coming and going", covered.Load())
+		}
 	}
 	close(stop)
 	busy.Wait()
@@ -437,7 +533,6 @@ func TestCoverWhileThePoliciesComeAndGo(t *testing.T) {
 	if resp := within(t, 5*time.Second, answered(r, 5*time.Second, question("web-1", "u1"))); resp.Result != cni.Covered {
 		t.Errorf("in the end: %+v", resp)
 	}
-	t.Logf("covered %d times in between", covered.Load())
 }
 
 func TestCoverSaysWhatItWaitedFor(t *testing.T) {
@@ -553,11 +648,8 @@ func TestThePluginIsPartOfBeingReady(t *testing.T) {
 	f.wires.plug("shop/web-1", 11)
 	var installed atomic.Bool
 	r, _ := node(t, f, func(cfg *RunConfig) {
-		cfg.Installed = func() (bool, string) {
-			if installed.Load() {
-				return true, "/etc/cni/net.d/10-aws.conflist"
-			}
-			return false, "no CNI configuration yet"
+		cfg.Plugin = func() (bool, string) {
+			return installed.Load(), "the CNI plugin is not in the node's CNI configuration: no CNI configuration yet"
 		}
 	})
 	soon(t, "every pod gone over", r.Ready)

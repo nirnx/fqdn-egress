@@ -54,7 +54,16 @@ func (a *agent) questions() []cni.Request {
 	return append([]cni.Request(nil), a.asked...)
 }
 
+// start has the agent listen and answer, and show a sign of life as a running agent does.
 func (a *agent) start(t *testing.T, dir string, answer cni.Response) {
+	t.Helper()
+	if err := cni.Touch(filepath.Join(dir, cni.AliveFile)); err != nil {
+		t.Error(err)
+	}
+	a.listen(t, dir, answer)
+}
+
+func (a *agent) listen(t *testing.T, dir string, answer cni.Response) {
 	t.Helper()
 	ln, err := cni.Listen(dir)
 	if err != nil {
@@ -83,9 +92,12 @@ func add4(t *testing.T, conf []byte, args string) (string, time.Duration, error)
 	return out.String(), time.Since(began), err
 }
 
-// same reports whether the plugin printed the result it was given.
-func same(t *testing.T, printed string) {
+// started is a pod that got through: the plugin printed the result it was given.
+func started(t *testing.T, printed string, err error) {
 	t.Helper()
+	if err != nil {
+		t.Fatalf("the pod did not start: %v", err)
+	}
 	var got, want any
 	if err := json.Unmarshal([]byte(printed), &got); err != nil {
 		t.Fatalf("printed %q: %v", printed, err)
@@ -98,13 +110,14 @@ func same(t *testing.T, printed string) {
 	}
 }
 
+// notes takes the notes the plugin left.
 func notes(t *testing.T, dir string) []cni.Missed {
 	t.Helper()
-	n, err := cni.Drain(filepath.Join(dir, cni.MissedFile))
-	if err != nil {
+	var got []cni.Missed
+	if err := cni.Drain(filepath.Join(dir, cni.MissedFile), func(m []cni.Missed) { got = m }); err != nil {
 		t.Fatal(err)
 	}
-	return n
+	return got
 }
 
 func TestAPodWaitsForTheAgentsWord(t *testing.T) {
@@ -113,10 +126,7 @@ func TestAPodWaitsForTheAgentsWord(t *testing.T) {
 		var a agent
 		a.start(t, dir, answer)
 		out, _, err := add4(t, stdin(dir), k8sArgs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		same(t, out)
+		started(t, out, err)
 		asked := a.questions()
 		if len(asked) != 1 {
 			t.Fatalf("the agent was asked %d times", len(asked))
@@ -136,16 +146,13 @@ func TestAPodWaitsForTheAgentsWord(t *testing.T) {
 	}
 }
 
-// No agent has run on the node for long, or ever: the pod starts at once, and a note says
-// that it did.
+// No agent has run on the node for long, or ever, and nothing listens: the pod starts at
+// once, and a note says that it did.
 func TestNoAgentAndNoneLately(t *testing.T) {
 	dir := t.TempDir()
-	out, took, err := add4(t, stdin(dir), k8sArgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	same(t, out)
-	if took > time.Second {
+	out, took, err := add4(t, stdin(dir, "timeout", "1m"), k8sArgs)
+	started(t, out, err)
+	if took > 10*time.Second {
 		t.Errorf("waited %s for an agent that is not there", took)
 	}
 	n := notes(t, dir)
@@ -162,8 +169,25 @@ func TestNoAgentAndNoneLately(t *testing.T) {
 	if err := os.Chtimes(alive, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if _, took, err := add4(t, stdin(dir), k8sArgs); err != nil || took > time.Second {
-		t.Errorf("with an agent an hour gone: %v after %s", err, took)
+	if out, took, err = add4(t, stdin(dir, "timeout", "1m"), k8sArgs); took > 10*time.Second {
+		t.Errorf("with an agent an hour gone: waited %s", took)
+	}
+	started(t, out, err)
+}
+
+// An agent that answers is asked, whatever its sign of life says: that file may be gone,
+// or cannot be written.
+func TestAnAgentThatAnswersIsAsked(t *testing.T) {
+	dir := t.TempDir()
+	var a agent
+	a.listen(t, dir, cni.Response{Result: cni.Covered, Names: 1})
+	out, _, err := add4(t, stdin(dir), k8sArgs)
+	started(t, out, err)
+	if len(a.questions()) != 1 {
+		t.Errorf("the agent was asked %d times", len(a.questions()))
+	}
+	if n := notes(t, dir); len(n) != 0 {
+		t.Errorf("a note about a pod the agent answered for: %+v", n)
 	}
 }
 
@@ -183,13 +207,10 @@ func TestWaitsForAnAgentOnItsWay(t *testing.T) {
 		a.start(t, dir, cni.Response{Result: cni.Covered, Names: 1})
 	}()
 	out, took, err := add4(t, stdin(dir), k8sArgs)
-	started := time.Now()
-	if err != nil {
-		t.Fatal(err)
-	}
-	same(t, out)
-	if at := <-came; started.Before(at) || took > 5*time.Second {
-		t.Errorf("the pod started after %s, %s before the agent came", took, at.Sub(started))
+	begun := time.Now()
+	started(t, out, err)
+	if at := <-came; begun.Before(at) || took > 9*time.Second {
+		t.Errorf("the pod started after %s, %s before the agent came", took, at.Sub(begun))
 	}
 	if len(a.questions()) != 1 {
 		t.Errorf("the agent was asked %d times", len(a.questions()))
@@ -199,50 +220,19 @@ func TestWaitsForAnAgentOnItsWay(t *testing.T) {
 	}
 }
 
+// The pod starts after the time it was given, and a note says so.
 func TestAnAgentThatDoesNotCome(t *testing.T) {
 	dir := t.TempDir()
 	if err := cni.Touch(filepath.Join(dir, cni.AliveFile)); err != nil {
 		t.Fatal(err)
 	}
-	// Ignore: the pod starts after the time it was given, and a note says so.
 	out, took, err := add4(t, stdin(dir, "timeout", "500ms"), k8sArgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	same(t, out)
-	if took < 450*time.Millisecond || took > 2*time.Second {
-		t.Errorf("the pod started after %s, with a timeout of 500ms", took)
+	started(t, out, err)
+	if took < 500*time.Millisecond {
+		t.Errorf("the pod started after %s, with a timeout of 500ms and an agent on its way", took)
 	}
 	if n := notes(t, dir); len(n) != 1 || !strings.Contains(n[0].Reason, "did not answer within 500ms") {
 		t.Errorf("notes %+v", n)
-	}
-
-	// Fail: it does not start.
-	out, took, err = add4(t, stdin(dir, "timeout", "500ms", "failurePolicy", "Fail"), k8sArgs)
-	if err == nil || !strings.Contains(err.Error(), "failurePolicy Fail") || !strings.Contains(err.Error(), "did not answer within 500ms") {
-		t.Errorf("error %v", err)
-	}
-	if out != "" {
-		t.Errorf("a result was printed for a pod that may not start: %s", out)
-	}
-	if took < 450*time.Millisecond {
-		t.Errorf("gave up after %s, with a timeout of 500ms", took)
-	}
-	if n := notes(t, dir); len(n) != 0 {
-		t.Errorf("a note about a pod that did not start: %+v", n)
-	}
-}
-
-// With Fail, an agent that is long gone is waited for all the same: pods may not start
-// without one.
-func TestFailWaitsForAnAgentLongGone(t *testing.T) {
-	dir := t.TempDir()
-	_, took, err := add4(t, stdin(dir, "timeout", "400ms", "failurePolicy", "Fail"), k8sArgs)
-	if err == nil {
-		t.Fatal("the pod started with no agent")
-	}
-	if took < 350*time.Millisecond {
-		t.Errorf("gave up after %s, with a timeout of 400ms", took)
 	}
 }
 
@@ -251,21 +241,13 @@ func TestTheAgentCannotSay(t *testing.T) {
 	var a agent
 	a.start(t, dir, cni.Response{Result: cni.Unknown, Message: "the policies cannot be read"})
 
-	out, took, err := add4(t, stdin(dir), k8sArgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	same(t, out)
-	if took > 2*time.Second || len(a.questions()) != 1 {
+	out, took, err := add4(t, stdin(dir, "timeout", "1m"), k8sArgs)
+	started(t, out, err)
+	if took > 30*time.Second || len(a.questions()) != 1 {
 		t.Errorf("asked %d times in %s: the agent's answer is final", len(a.questions()), took)
 	}
 	if n := notes(t, dir); len(n) != 1 || !strings.Contains(n[0].Reason, "the policies cannot be read") {
 		t.Errorf("notes %+v", n)
-	}
-
-	_, _, err = add4(t, stdin(dir, "failurePolicy", "Fail"), k8sArgs)
-	if err == nil || !strings.Contains(err.Error(), "the policies cannot be read") {
-		t.Errorf("error %v", err)
 	}
 }
 
@@ -274,14 +256,14 @@ func TestWhatIsNoPodIsNotAskedAbout(t *testing.T) {
 	var a agent
 	a.start(t, dir, cni.Response{Result: cni.Unknown})
 	for _, args := range []string{"", "IgnoreUnknown=1", "K8S_POD_NAME=web-1"} {
-		out, _, err := add4(t, stdin(dir, "failurePolicy", "Fail"), args)
-		if err != nil {
-			t.Fatalf("with the arguments %q: %v", args, err)
-		}
-		same(t, out)
+		out, _, err := add4(t, stdin(dir), args)
+		started(t, out, err)
 	}
 	if len(a.questions()) != 0 {
 		t.Errorf("the agent was asked %d times", len(a.questions()))
+	}
+	if n := notes(t, dir); len(n) != 0 {
+		t.Errorf("notes about what is no pod: %+v", n)
 	}
 }
 
@@ -293,16 +275,16 @@ func TestConfiguration(t *testing.T) {
 		"a timeout of nothing": stdin(dir, "timeout", "0s"),
 		"a long timeout":       stdin(dir, "timeout", "3m"),
 		"no timeout":           stdin(dir, "timeout", "soon"),
-		"an unknown policy":    stdin(dir, "failurePolicy", "Sometimes"),
 		"no time of absence":   stdin(dir, "absentAfter", "-1s"),
 	} {
 		if out, _, err := add4(t, conf, k8sArgs); err == nil || out != "" {
 			t.Errorf("%s: error %v, printed %q", name, err, out)
 		}
 	}
-	// What the agent writes into the chain is taken.
-	c, err := load(stdin(dir, "timeout", "30s", "failurePolicy", "Fail"))
-	if err != nil || c.timeout != 30*time.Second || c.FailurePolicy != Fail || c.absentAfter != 2*time.Minute || c.Dir != dir {
+	// What the agent writes into the chain is taken, and what an agent of another version
+	// wrote besides is no reason to keep a pod from starting.
+	c, err := load(stdin(dir, "timeout", "30s", "somethingOfLater", "x"))
+	if err != nil || c.timeout != 30*time.Second || c.absentAfter != 2*time.Minute || c.Dir != dir {
 		t.Errorf("configuration %+v, %v", c, err)
 	}
 }
@@ -321,6 +303,9 @@ func TestTheRestIsNothing(t *testing.T) {
 // one that comes next: a pod that starts while the agent is replaced gets its word.
 func TestAsksTheNextAgent(t *testing.T) {
 	dir := t.TempDir()
+	if err := cni.Touch(filepath.Join(dir, cni.AliveFile)); err != nil {
+		t.Fatal(err)
+	}
 	ln, err := cni.Listen(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -343,19 +328,21 @@ func TestAsksTheNextAgent(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		next.start(t, dir, cni.Response{Result: cni.Covered, Names: 1})
 	}()
-	out, _, err := add4(t, stdin(dir, "failurePolicy", "Fail"), k8sArgs)
-	if err != nil {
-		t.Fatalf("the agent that stopped had the last word: %v", err)
-	}
-	same(t, out)
+	out, _, err := add4(t, stdin(dir, "timeout", "1m"), k8sArgs)
+	started(t, out, err)
 	if len(next.questions()) != 1 {
 		t.Errorf("the next agent was asked %d times", len(next.questions()))
 	}
+	if n := notes(t, dir); len(n) != 0 {
+		t.Errorf("the agent that stopped had the last word: %+v", n)
+	}
 }
 
-// An agent that holds its socket and does nothing more: no sign of life for long, and it
-// is not even asked. One that showed one a moment ago gets the time the pod may wait.
+// An agent that holds its socket and does nothing more. While its sign of life is fresh
+// it gets the time the pod may wait; once it has shown none for long, a moment.
 func TestAnAgentThatListensAndIsGone(t *testing.T) {
+	lastChance = 300 * time.Millisecond
+	defer func() { lastChance = time.Second }()
 	dir := t.TempDir()
 	ln, err := cni.Listen(dir)
 	if err != nil {
@@ -363,16 +350,16 @@ func TestAnAgentThatListensAndIsGone(t *testing.T) {
 	}
 	defer ln.Close() // nobody accepts
 	alive := filepath.Join(dir, cni.AliveFile)
-
-	out, took, err := add4(t, stdin(dir, "timeout", "600ms"), k8sArgs)
-	if err != nil {
+	if err := cni.Touch(alive); err != nil {
 		t.Fatal(err)
 	}
-	same(t, out)
-	if took < 500*time.Millisecond {
-		t.Errorf("gave up after %s on an agent that was there a moment ago, with a timeout of 600ms", took)
+
+	out, took, err := add4(t, stdin(dir, "timeout", "800ms"), k8sArgs)
+	started(t, out, err)
+	if took < 800*time.Millisecond {
+		t.Errorf("gave up after %s on an agent that was there a moment ago, with a timeout of 800ms", took)
 	}
-	if n := notes(t, dir); len(n) != 1 || !strings.Contains(n[0].Reason, "did not answer within 600ms") {
+	if n := notes(t, dir); len(n) != 1 || !strings.Contains(n[0].Reason, "did not answer within 800ms") {
 		t.Errorf("notes %+v", n)
 	}
 
@@ -380,21 +367,12 @@ func TestAnAgentThatListensAndIsGone(t *testing.T) {
 	if err := os.Chtimes(alive, long, long); err != nil {
 		t.Fatal(err)
 	}
-	out, took, err = add4(t, stdin(dir, "timeout", "30s"), k8sArgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	same(t, out)
-	if took > 5*time.Second {
-		t.Errorf("waited %s for an agent that has shown no sign of life for an hour", took)
+	out, took, err = add4(t, stdin(dir, "timeout", "1m"), k8sArgs)
+	started(t, out, err)
+	if took < 300*time.Millisecond || took > 30*time.Second {
+		t.Errorf("gave an agent that has shown no sign of life for an hour %s; it gets 300ms here", took)
 	}
 	if n := notes(t, dir); len(n) != 1 || !strings.Contains(n[0].Reason, "no agent has shown a sign of life") {
 		t.Errorf("notes %+v", n)
-	}
-
-	// Where pods may not start without the agent, it is waited for whatever its state.
-	_, took, err = add4(t, stdin(dir, "timeout", "600ms", "failurePolicy", "Fail"), k8sArgs)
-	if err == nil || took < 500*time.Millisecond {
-		t.Errorf("with Fail: %v after %s", err, took)
 	}
 }

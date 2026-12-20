@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +26,13 @@ const awsType = "aws-cni"
 
 // What the runtime takes for a CNI configuration, by the file's extension.
 var confExtensions = map[string]bool{".conf": true, ".conflist": true, ".json": true}
+
+// The largest configuration that is read. The VPC CNI's is a kilobyte.
+const maxConf = 1 << 20
+
+// What a file is called while it is on its way into a directory, or out of it. Nothing a
+// runtime takes for a CNI configuration or a plugin.
+const stagedSuffix = ".fqdn-egress-tmp"
 
 // Installer keeps the plugin on a node: its binary among the host's CNI plugins, and its
 // entry at the end of the chain the node's CNI configuration holds.
@@ -62,13 +70,16 @@ type stamp struct {
 
 func stampOf(info fs.FileInfo) stamp { return stamp{info.Size(), info.ModTime(), info.Mode()} }
 
-// Installed reports whether the plugin is in the node's CNI configuration now, and in
-// which file, or else why it is not.
+// Installed reports whether the plugin was in the node's CNI configuration when the
+// installer last looked, and in which file, or else why it was not.
 func (i *Installer) Installed() (bool, string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.file != "" {
 		return true, i.file
+	}
+	if i.problem == "" {
+		return false, "it has not been looked for yet"
 	}
 	return false, i.problem
 }
@@ -76,23 +87,16 @@ func (i *Installer) Installed() (bool, string) {
 // Run installs the plugin and keeps it installed until ctx ends. It leaves the plugin in
 // place then: pods that start while the next agent is on its way wait for it.
 func (i *Installer) Run(ctx context.Context) {
+	sweepStaged(i.BinDir)
+	sweepStaged(i.ConfDir)
 	var (
 		changes <-chan struct{}
 		stop    = func() {}
-		watched fs.FileInfo
 	)
 	defer func() { stop() }()
 	for {
-		// The directory as it is now. One that was made after the agent started, or that
-		// took another's place, is the one to watch from here on.
-		if info, err := os.Stat(i.ConfDir); err != nil || watched == nil || !os.SameFile(info, watched) {
-			stop()
-			changes, stop, watched = nil, func() {}, nil
-			if err == nil {
-				if changes, stop = i.watch(); changes != nil {
-					watched = info
-				}
-			}
+		if changes == nil {
+			changes, stop = i.watch()
 		}
 		// With the watch, the look every few seconds is for what the watch does not
 		// report: the binary.
@@ -109,7 +113,11 @@ func (i *Installer) Run(ctx context.Context) {
 			case <-time.After(blind):
 			}
 			select {
-			case <-changes:
+			case _, open := <-changes:
+				if !open {
+					stop()
+					changes, stop = nil, func() {}
+				}
 			default:
 			}
 			continue
@@ -119,8 +127,14 @@ func (i *Installer) Run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-changes:
+		case _, open := <-changes:
 			timer.Stop()
+			if !open {
+				// The watch ended. Without one the directory is looked at by the clock,
+				// and another is tried each time.
+				stop()
+				changes, stop = nil, func() {}
+			}
 		case <-timer.C:
 		}
 	}
@@ -231,7 +245,9 @@ func (i *Installer) ensureBinary() error {
 			os.Remove(tmp)
 			return err
 		}
-		syncDir(i.BinDir)
+		if err := syncDir(i.BinDir); err != nil {
+			return err
+		}
 		i.Log.Info("installed the CNI plugin's binary", "path", dst)
 	}
 	info, err := os.Stat(dst)
@@ -284,12 +300,11 @@ func sum(path string) ([sha256.Size]byte, error) {
 	return out, nil
 }
 
-// stage writes a file beside path, whole and on disk, to be renamed into path's place, and
-// returns its name. The name is nothing a runtime takes for a CNI configuration or a
-// plugin. With like, the file gets that file's owner, or the staging fails: a
+// stage writes a file beside path, whole and on disk, to take path's place, and returns
+// its name. With like, the file gets that file's owner, or the staging fails: a
 // configuration does not change hands for being edited.
 func stage(path string, content io.Reader, mode fs.FileMode, like fs.FileInfo) (string, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.fqdn-egress-tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*"+stagedSuffix)
 	if err != nil {
 		return "", err
 	}
@@ -327,13 +342,32 @@ func stage(path string, content io.Reader, mode fs.FileMode, like fs.FileInfo) (
 	return tmp.Name(), nil
 }
 
-// syncDir puts a directory's entries on disk, so that what was renamed into it is there
-// after the host lost power. Where that cannot be done there is nothing more to do.
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
+// sweepStaged removes what a process that stopped in the middle of a replacement left in
+// a directory. Not what is a minute old or less: that may be another's, on its way.
+func sweepStaged(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
 	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(e.Name(), stagedSuffix) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Minute {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// syncDir puts a directory's entries on disk, so that what was put into it is there after
+// the host lost power.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // errNoConfiguration says the node's CNI has not written its configuration yet.
@@ -365,92 +399,117 @@ func chainFile(dir string) (string, error) {
 	return filepath.Join(dir, names[0]), nil
 }
 
-// errChanged says a configuration was written by someone else while it was being edited.
-var errChanged = errors.New("it was written again meanwhile")
+// readConf reads a configuration whole.
+func readConf(path string) ([]byte, fs.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	conf, err := io.ReadAll(io.LimitReader(f, maxConf+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(conf) > maxConf {
+		return nil, nil, fmt.Errorf("it is larger than %d bytes", maxConf)
+	}
+	return conf, info, nil
+}
 
-// beforeRename stands in tests for the moment between the last look at a configuration
-// and its replacement, which is when its owner must not write and may.
-var beforeRename = func() {}
+var (
+	// beforeExchange stands in tests for the moment between reading a configuration and
+	// putting another in its place, which is when its owner must not write and may.
+	beforeExchange = func() {}
+	// How long a file that was taken out of its place while its owner was writing it is
+	// given to become a whole configuration.
+	settlePatience = 5 * time.Second
+	// How many times in a row a configuration is put in place of one that turned out to
+	// have been written meanwhile.
+	exchangeRounds = 4
+)
 
-// rewrite replaces a configuration by what edit makes of it, unless that is what it is,
+// rewrite puts what edit makes of a configuration in its place, unless that is what it is,
 // and reports whether it wrote.
 //
-// The CNI that owns the file may write it at any time, into the file that is there and not
-// in one step. So a file that cannot be read as JSON is half written and is left for the
-// next look, and so is one that changed between being read and being replaced. The
-// replacement is staged before that last look, so that only the rename follows it. What
-// the owner writes in the instant between the two goes into a file that is in the
-// directory no more: it is still open here, is seen to have changed, and is edited and put
-// in place in its turn.
+// The CNI that owns the file may write it at any time, into the file that is there, and
+// not in one step. A file that cannot be read as JSON is half written and is left for the
+// next look. And nothing its owner writes is lost: the new file and the one in place
+// change places in one step, so what was in place at that instant, whatever it was by
+// then, is at hand under the other name. If it is not what was read, its owner wrote it
+// in between (or is still writing: a writer that had it open goes on in the same file):
+// then that is the newest there is, and once it is whole it is edited and put in place in
+// its turn.
 func rewrite(file string, edit func([]byte) ([]byte, bool, error)) (wrote bool, err error) {
-	src, err := os.Open(file)
+	conf, info, err := readConf(file)
 	if err != nil {
 		return false, err
 	}
-	defer src.Close()
-	read, err := src.Stat()
-	if err != nil {
+	out, changed, err := edit(conf)
+	if err != nil || !changed {
 		return false, err
 	}
-	// What the path has to lead to for the replacement to go ahead: at first the file that
-	// was read, later the one that was put in its place.
-	inPlace := read
-	for round := 0; ; round++ {
-		conf, err := io.ReadAll(io.NewSectionReader(src, 0, 1<<20))
+	// expect is what the file in place holds, as far as is known here. failed is what
+	// edit made of something that had to be put in place all the same.
+	var failed error
+	expect := conf
+	for round := 0; round < exchangeRounds; round++ {
+		tmp, err := stage(file, bytes.NewReader(out), info.Mode().Perm(), info)
 		if err != nil {
 			return wrote, err
 		}
-		out, changed, err := edit(conf)
-		if err != nil || !changed {
-			return wrote, err
-		}
-		tmp, err := stage(file, bytes.NewReader(out), read.Mode().Perm(), read)
-		if err != nil {
-			return wrote, err
-		}
-		now, err := os.Stat(file)
-		if err == nil && (!os.SameFile(inPlace, now) || stampOf(inPlace) != stampOf(now)) {
-			err = errChanged
-		}
-		if err != nil {
+		beforeExchange()
+		if err := exchange(tmp, file); err != nil {
 			os.Remove(tmp)
-			return wrote, err
+			return wrote, fmt.Errorf("putting it in place: %w", err)
 		}
-		beforeRename()
-		if err := os.Rename(tmp, file); err != nil {
-			os.Remove(tmp)
-			return wrote, err
-		}
-		syncDir(filepath.Dir(file))
 		wrote = true
-		if inPlace, err = os.Stat(file); err != nil {
-			return wrote, err
-		}
-		// The file that was read, as it is now. Nobody else can reach it any more, so once
-		// it has stopped changing, it has for good.
-		after, err := src.Stat()
+		// tmp is now the file that was in place.
+		was, err := settled(tmp, expect)
+		os.Remove(tmp)
 		if err != nil {
-			return wrote, err
+			return wrote, fmt.Errorf("its owner wrote it while it was being replaced, and what it wrote is lost until it writes again: %w", err)
 		}
-		if stampOf(after) == stampOf(read) {
-			return wrote, nil
-		}
-		if round == 3 {
-			return wrote, errChanged
-		}
-		// Its owner may still be writing: until it reads as a configuration, for a moment.
-		for try := 0; try < 50; try++ {
-			conf, err := io.ReadAll(io.NewSectionReader(src, 0, 1<<20))
-			if err == nil {
-				if _, _, err = parse(conf); err == nil {
-					break
-				}
+		if bytes.Equal(was, expect) {
+			if err := syncDir(filepath.Dir(file)); err != nil {
+				return wrote, err
 			}
-			time.Sleep(20 * time.Millisecond)
+			return wrote, failed
 		}
-		if read, err = src.Stat(); err != nil {
-			return wrote, err
+		expect = out
+		// Whatever edit makes of it, it goes in place: it is the owner's last word.
+		if out, _, failed = edit(was); failed != nil {
+			out = was
 		}
+	}
+	return wrote, errors.New("its owner wrote it each time it was replaced")
+}
+
+// settled returns what a file that was taken out of its place holds once nobody writes it
+// any more. That is at once if it holds what it is expected to. Otherwise its owner wrote
+// it, and may not be done: it truncated the file as it opened it, and what is not a whole
+// configuration yet is none, since nothing short of all of a JSON text is one.
+func settled(path string, expect []byte) ([]byte, error) {
+	deadline := time.Now().Add(settlePatience)
+	for {
+		conf, _, err := readConf(path)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(conf, expect) {
+			return conf, nil
+		}
+		_, _, err = parse(conf)
+		if err == nil {
+			return conf, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -538,59 +597,86 @@ func withoutPlugin(conf []byte) ([]byte, bool, error) {
 	return out, true, err
 }
 
-// Remove takes the plugin off a node: its entry out of every chain that holds it, then,
-// after grace, its binary and what is left of the directory the agent and the plugin
-// shared. It returns what it removed.
-//
-// The binary goes only when no chain names it: one that could not be looked at may. And it
-// goes later than the entry, because a runtime that read the chain a moment ago may still
-// be working through it for some pod, and looks for each plugin's binary when it gets to
-// it.
-func Remove(binDir, confDir, runDir string, grace time.Duration) ([]string, error) {
-	var removed []string
+// How long a chain that cannot be read is given to become one that can.
+var unchainPatience = 2 * time.Second
+
+// unchain takes the plugin's entry out of every chain of a directory that holds it, and
+// returns the files it was in. A chain that cannot be read may hold it: that is an error.
+func unchain(ctx context.Context, confDir string) ([]string, error) {
 	entries, err := os.ReadDir(confDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("the configurations in %s cannot be listed, so the plugin's binary stays: %w", confDir, err)
+		return nil, err
 	}
-	took := false
+	var from []string
 	for _, e := range entries {
+		// Only a chain can hold it.
 		if e.IsDir() || filepath.Ext(e.Name()) != ".conflist" {
 			continue
 		}
 		file := filepath.Join(confDir, e.Name())
-		was := false
-		edit := func(conf []byte) ([]byte, bool, error) {
-			out, changed, err := withoutPlugin(conf)
-			// A file that cannot be read and does not so much as mention the plugin is
-			// nobody's to judge here.
-			if err != nil && !bytes.Contains(conf, []byte("fqdn")) {
-				return conf, false, nil
-			}
-			was = was || changed
-			return out, changed, err
+		// Its owner may be writing it: again after a moment, for a while.
+		wrote, err := rewrite(file, withoutPlugin)
+		for until := time.Now().Add(unchainPatience); err != nil && time.Now().Before(until) && ctx.Err() == nil; {
+			time.Sleep(50 * time.Millisecond)
+			var again bool
+			again, err = rewrite(file, withoutPlugin)
+			wrote = wrote || again
 		}
-		// The owner of the file may be writing it: again after a moment, and after two
-		// seconds of that it is an error.
-		_, err := rewrite(file, edit)
-		for try := 0; err != nil && try < 20; try++ {
-			time.Sleep(100 * time.Millisecond)
-			_, err = rewrite(file, edit)
+		if wrote {
+			from = append(from, file)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return from, fmt.Errorf("%s: %w", file, err)
+		}
+	}
+	return from, nil
+}
+
+// Remove takes the plugin off a node: its entry out of every chain that holds it, then its
+// binary and what is left in the directory the agent and the plugin shared. It returns
+// what it removed.
+//
+// The binary goes only once no chain has named it for as long as grace. A chain that names
+// a binary that is not there fails every pod of the node, and a runtime that read the chain
+// a moment ago may still be working through it for some pod, and looks for each plugin's
+// binary when it gets to it. So with any doubt the binary stays, and that is an error: a
+// chain that cannot be read, an entry that came back while the time passed, ctx ending
+// before it has. What an earlier Remove left undone is done by the next.
+func Remove(ctx context.Context, binDir, confDir, runDir string, grace time.Duration) (removed []string, err error) {
+	sweepStaged(confDir)
+	sweepStaged(binDir)
+	from, err := unchain(ctx, confDir)
+	for _, file := range from {
+		removed = append(removed, "the entry in "+file)
+	}
+	if err != nil {
+		return removed, fmt.Errorf("the plugin's binary stays while a chain may name it: %w", err)
+	}
+	binary := filepath.Join(binDir, Type)
+	if _, err := os.Lstat(binary); err == nil {
+		select {
+		case <-ctx.Done():
+			return removed, fmt.Errorf("the plugin's binary stays: stopped before its chains had been without it for %s", grace)
+		case <-time.After(grace):
+		}
+		// What took the entry out may not be the only one that writes there.
+		again, err := unchain(ctx, confDir)
+		for _, file := range again {
+			removed = append(removed, "the entry in "+file+", which was there again")
 		}
 		if err != nil {
-			return removed, fmt.Errorf("%s: %w: the plugin's binary stays while a chain may name it", file, err)
+			return removed, fmt.Errorf("the plugin's binary stays while a chain may name it: %w", err)
 		}
-		if was {
-			removed = append(removed, "the entry in "+file)
-			took = true
+		if len(again) > 0 {
+			return removed, errors.New("the plugin's binary stays: its entry came back while its chains were waited out")
 		}
-	}
-	if took && grace > 0 {
-		time.Sleep(grace)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return removed, err
 	}
 	var errs []error
-	paths := []string{filepath.Join(binDir, Type)}
+	paths := []string{binary}
 	if runDir != "" {
-		for _, name := range []string{SocketFile, AliveFile, MissedFile, MissedFile + ".read"} {
+		for _, name := range []string{SocketFile, AliveFile, MissedFile} {
 			paths = append(paths, filepath.Join(runDir, name))
 		}
 	}
@@ -603,4 +689,71 @@ func Remove(binDir, confDir, runDir string, grace time.Duration) ([]string, erro
 		}
 	}
 	return removed, errors.Join(errs...)
+}
+
+// Remover takes the plugin off a node for an agent that goes on without it, and keeps at
+// it until it is off.
+type Remover struct {
+	BinDir  string
+	ConfDir string
+	RunDir  string
+	// Grace is how long the binary stays after its entry left the chains.
+	Grace time.Duration
+	Log   *slog.Logger
+
+	mu      sync.Mutex
+	off     bool
+	problem string
+
+	// retry is the time between two attempts. Zero is the default; tests shorten it.
+	retry time.Duration
+}
+
+// Removed reports whether the plugin is off the node, or else why it is not yet.
+func (r *Remover) Removed() (bool, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.off {
+		return true, ""
+	}
+	if r.problem == "" {
+		return false, "it is being taken off"
+	}
+	return false, r.problem
+}
+
+// Run returns when the plugin is off the node, or ctx ends.
+func (r *Remover) Run(ctx context.Context) {
+	for {
+		removed, err := Remove(ctx, r.BinDir, r.ConfDir, r.RunDir, r.Grace)
+		for _, what := range removed {
+			r.Log.Info("took the CNI plugin off the node", "removed", what)
+		}
+		r.mu.Lock()
+		said := r.problem
+		r.off, r.problem = err == nil, ""
+		if err != nil {
+			r.problem = err.Error()
+		}
+		r.mu.Unlock()
+		if err == nil {
+			r.Log.Info("the CNI plugin is off the node")
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err.Error() != said {
+			r.Log.Warn("the CNI plugin is not off the node yet, and that is tried again", "error", err)
+		}
+		retry := r.retry
+		if retry == 0 {
+			retry = 5 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retry):
+		}
+	}
 }

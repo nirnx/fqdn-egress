@@ -66,10 +66,11 @@ type RunConfig struct {
 	// rules, a connection opened before that is never answered, and the client would wait
 	// half a minute for it before it tried another. Nil: the API is asked at once.
 	Reach func(context.Context) error
-	// Installed reports whether the CNI plugin is in the node's CNI configuration, and if
-	// not, why. Given it, the agent is not ready until it is: the plugin is what holds a
-	// pod's start for the agent. Nil: there is no plugin.
-	Installed func() (bool, string)
+	// Plugin reports whether the CNI plugin is where the agent was told to have it: in the
+	// node's CNI configuration, where it holds a pod's start for the agent, or off the
+	// node. If not, it says why, and the agent is not ready. Nil: there is no plugin, and
+	// none to take away.
+	Plugin func() (bool, string)
 
 	// reachFor stands in for reachPatience in tests.
 	reachFor time.Duration

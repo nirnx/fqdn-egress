@@ -57,25 +57,21 @@ stalePoliciesAfter: 0s
 cni:
   enabled: false
   # To turn the plugin off again on nodes that have it: enabled false and remove true, for
-  # one rollout. The agent then takes the plugin off its node when it starts, for which it
-  # still mounts the directories. Without that the entry stays in the nodes' CNI
-  # configuration until the VPC CNI next starts there, asking for an agent that no longer
-  # answers: with failurePolicy Fail, no pod starts on such a node. Back to false after.
+  # one rollout. The agent then takes the plugin off its node, for which it still mounts
+  # the directories, and is ready once it is off. Without that the entry stays in the
+  # nodes' CNI configuration until the VPC CNI next starts there, asking for an agent that
+  # no longer answers it: nothing waits for that, and nothing is tidy. Back to false after.
   remove: false
   # The host's directories of CNI plugins and of CNI configurations, and a directory the
-  # agent and the plugin share. The agent mounts the first, the directory above the second
-  # (so that it sees the second being made or replaced) and the third, and writes to them.
+  # agent and the plugin share. The agent mounts the three and writes to them.
   binDir: /opt/cni/bin
   confDir: /etc/cni/net.d
   runDir: /run/fqdn-egress
-  # The longest a pod's start waits for the agent.
+  # The longest a pod's start waits for the agent, up to two minutes. A pod the agent did
+  # not vouch for in that time starts all the same, as it would without the plugin, and the
+  # agent says so in its log and counts it (fqdn_egress_cni_unanswered_total). An agent
+  # that has shown no sign of life for two minutes is not waited for.
   timeout: 10s
-  # What becomes of a pod when the agent has not given its word in that time. Ignore: it
-  # starts, as it would without the plugin, and the agent says so in its log and counts it
-  # (fqdn_egress_cni_unanswered_total). Fail: its sandbox is refused and the kubelet tries
-  # again, so no pod on the pod network starts on a node whose agent is not running. With
-  # Ignore, an agent that has not run for two minutes is not waited for at all.
-  failurePolicy: Ignore
 
 # The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.
 bpffs: /sys/fs/bpf
@@ -108,11 +104,11 @@ limits:
 
 extraArgs: []
 
-# true: instead of the agent, every node runs `fqdn-egress cleanup`, which takes the programs
-# off all interfaces and deletes the maps, and with cni.enabled takes the CNI plugin off the
-# node first. Set it, upgrade, wait for the rollout to finish (a pod is ready when its node
-# is clean), then uninstall the chart; an uninstall alone leaves the programs in place
-# until the nodes are replaced, and the plugin until the VPC CNI next starts there.
+# true: instead of the agent, every node runs `fqdn-egress cleanup`, which takes the CNI
+# plugin off the node if it is there, the programs off all interfaces, and deletes the
+# maps. Set it, upgrade, wait for the rollout to finish (a pod is ready when its node is
+# clean), then uninstall the chart; an uninstall alone leaves the programs in place until
+# the nodes are replaced, and the plugin's entry until the VPC CNI next starts there.
 cleanup: false
 
 resources:

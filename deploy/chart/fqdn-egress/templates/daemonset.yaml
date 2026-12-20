@@ -31,9 +31,10 @@ spec:
       {{- /* `helm upgrade --reuse-values` from a release made before the plugin has no cni
              values at all. */}}
       {{- $cni := .Values.cni | default dict }}
-      {{- $confDir := $cni.confDir | default "/etc/cni/net.d" }}
       {{- $runDir := $cni.runDir | default "/run/fqdn-egress" }}
-      {{- $hostDirs := or $cni.enabled $cni.remove }}
+      {{- /* With the plugin, to take it off, and to clean a node, which takes it off
+             whatever the release's values say. */}}
+      {{- $hostDirs := or $cni.enabled $cni.remove .Values.cleanup }}
       serviceAccountName: {{ include "fqdn-egress.fullname" . }}
       # The host's network namespace is where the pods' interfaces are. With this DNS policy
       # the agent's resolv.conf names the cluster's resolver, which it trusts by default.
@@ -56,11 +57,9 @@ spec:
             - -bpffs=/sys/fs/bpf/fqdn-egress
             - -wait
             - -listen=:{{ .Values.port }}
-            {{- if $hostDirs }}
             - -cni-bin-dir=/host/cni/bin
-            - -cni-conf-dir=/host/cni/etc/{{ base $confDir }}
+            - -cni-conf-dir=/host/cni/net.d
             - -cni-run-dir={{ $runDir }}
-            {{- end }}
           {{- else }}
           args:
             - agent
@@ -75,12 +74,11 @@ spec:
             - -stale-policies-after={{ .Values.stalePoliciesAfter | default "0s" }}
             {{- if $hostDirs }}
             - -cni-bin-dir=/host/cni/bin
-            - -cni-conf-dir=/host/cni/etc/{{ base $confDir }}
+            - -cni-conf-dir=/host/cni/net.d
             - -cni-run-dir={{ $runDir }}
             {{- end }}
             {{- if $cni.enabled }}
             - -cni-timeout={{ $cni.timeout | default "10s" }}
-            - -cni-failure-policy={{ $cni.failurePolicy | default "Ignore" }}
             {{- else if $cni.remove }}
             - -cni-remove
             {{- end }}
@@ -135,10 +133,8 @@ spec:
             {{- if $hostDirs }}
             - name: cni-bin
               mountPath: /host/cni/bin
-            # The directory above the configurations: one that is made later, or put in
-            # another's place, is seen through it.
-            - name: cni-etc
-              mountPath: /host/cni/etc
+            - name: cni-conf
+              mountPath: /host/cni/net.d
             # The plugin runs on the host and is told this path: the same for both.
             - name: cni-run
               mountPath: {{ $runDir }}
@@ -156,9 +152,9 @@ spec:
           hostPath:
             path: {{ $cni.binDir | default "/opt/cni/bin" }}
             type: DirectoryOrCreate
-        - name: cni-etc
+        - name: cni-conf
           hostPath:
-            path: {{ dir $confDir }}
+            path: {{ $cni.confDir | default "/etc/cni/net.d" }}
             type: DirectoryOrCreate
         - name: cni-run
           hostPath:
