@@ -197,7 +197,7 @@ func TestTheEntryComesBack(t *testing.T) {
 	n.write(n.file("10-aws.conflist"), awsConf)
 	i := n.installer(nil)
 	// Nobody looks by the clock here: what follows is the watch's doing.
-	i.lookWatching, i.lookBlind = time.Hour, 50*time.Millisecond
+	i.lookWatching, i.lookBlind = time.Hour, time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { i.Run(ctx); close(done) }()
@@ -248,6 +248,8 @@ func TestAnEntryOfOtherSettingsIsReplaced(t *testing.T) {
 }
 
 func TestNoPlaceForThePlugin(t *testing.T) {
+	settlePatience = 100 * time.Millisecond
+	defer func() { settlePatience = 5 * time.Second }()
 	other := strings.ReplaceAll(awsConf, `"type": "aws-cni"`, `"type": "some-cni"`)
 	for name, tc := range map[string]struct {
 		files map[string]string
@@ -256,9 +258,11 @@ func TestNoPlaceForThePlugin(t *testing.T) {
 		"no configuration yet":   {nil, "no CNI configuration yet"},
 		"another CNI's chain":    {map[string]string{"10-other.conflist": other}, "no aws-cni plugin"},
 		"half written":           {map[string]string{"10-aws.conflist": awsConf[:len(awsConf)/2]}, "not JSON"},
+		"nothing in it":          {map[string]string{"10-aws.conflist": ""}, "not JSON"},
+		"not a chain at all":     {map[string]string{"10-aws.conflist": `["aws-cni"]`}, "not a JSON object"},
 		"a single plugin":        {map[string]string{"10-aws.conf": `{"cniVersion":"0.4.0","type":"aws-cni"}`}, "single plugin"},
 		"no chain in the file":   {map[string]string{"10-aws.conflist": `{"cniVersion":"0.4.0","name":"x"}`}, "no list of plugins"},
-		"more than one document": {map[string]string{"10-aws.conflist": awsConf + "\n}"}, "something follows"},
+		"more than one document": {map[string]string{"10-aws.conflist": awsConf + "\n}"}, "not JSON"},
 		"the first is another's": {map[string]string{"05-other.conflist": other, "10-aws.conflist": awsConf}, "no aws-cni plugin"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -319,6 +323,75 @@ func TestAConfigurationThatAppears(t *testing.T) {
 	i.Ensure()
 	if ok, _ := i.Installed(); ok {
 		t.Fatal("installed after the configuration went")
+	}
+}
+
+// On a node that has just joined, the installer is told of the configuration the moment
+// its file is made, which is before its owner has written a word into it. It waits for the
+// words: looking again later would leave the first pods of the node without the plugin.
+func TestAConfigurationThatIsBeingWritten(t *testing.T) {
+	for name, begin := range map[string]string{"nothing in it yet": "", "half of it": awsConf[:len(awsConf)/2]} {
+		t.Run(name, func(t *testing.T) {
+			n := newNode(t)
+			file := n.file("10-aws.conflist")
+			f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(begin); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer f.Close()
+				time.Sleep(150 * time.Millisecond)
+				_, _ = f.WriteString(awsConf[len(begin):])
+			}()
+			i := n.installer(nil)
+			if !i.Ensure() {
+				t.Error("a configuration that was being written counts as one that failed")
+			}
+			<-done
+			if ok, why := i.Installed(); !ok {
+				t.Fatalf("not installed: %s", why)
+			}
+			if got := types(n.plugins(file)); got != "aws-cni egress-cni portmap fqdn-egress" {
+				t.Errorf("the chain is %q", got)
+			}
+		})
+	}
+}
+
+// And the same when the plugin is taken off: a chain its owner is writing is waited for,
+// not taken for one that cannot be read.
+func TestRemoveWaitsForAChainThatIsBeingWritten(t *testing.T) {
+	n := newNode(t)
+	file := n.file("10-aws.conflist")
+	n.write(file, awsConf)
+	n.installer(nil).Ensure()
+	with := n.read(file)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer f.Close()
+		time.Sleep(150 * time.Millisecond)
+		_, _ = f.WriteString(with)
+	}()
+	removed, err := Remove(context.Background(), n.bin, n.conf, "", 0)
+	<-done
+	if err != nil {
+		t.Fatalf("removed %q, error %v", removed, err)
+	}
+	if got := types(n.plugins(file)); got != "aws-cni egress-cni portmap" {
+		t.Errorf("the chain is %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(n.bin, Type)); !os.IsNotExist(err) {
+		t.Errorf("the binary is still there: %v", err)
 	}
 }
 
@@ -403,8 +476,8 @@ func mtu(value string) string {
 // The VPC CNI writes its configuration into the file that is there, whenever it starts. If
 // it does so in the instant between the installer's reading the file and putting another
 // in its place, its words would go into a file nobody reads any more. The two files change
-// places in one step, the installer looks at the one it took out, and what its owner wrote
-// there is edited and put in place in its turn.
+// places in one step, the installer looks at the one it took out, and when that is not what
+// it had read, the file goes back to its place as it is and the edit starts over from it.
 func TestTheOwnersWriteIsNotLost(t *testing.T) {
 	for name, tc := range map[string]struct {
 		owner     func(t *testing.T, path string, call int)
@@ -455,7 +528,7 @@ func TestTheOwnersWriteIsNotLost(t *testing.T) {
 				t.Error(err)
 			}
 		}, "9001", 1},
-		// What it writes needs no edit, and is not in place for that.
+		// What it writes needs no edit: it goes back to its place, and that is all.
 		"with the entry in it": {func(t *testing.T, path string, call int) {
 			if call != 1 {
 				return
@@ -467,8 +540,8 @@ func TestTheOwnersWriteIsNotLost(t *testing.T) {
 			if err := os.WriteFile(path, conf, 0o644); err != nil {
 				t.Error(err)
 			}
-		}, "1500", 2},
-		// And again while that is put right: into the file the installer had put there.
+		}, "1500", 1},
+		// And again the next time round.
 		"twice": {func(t *testing.T, path string, call int) {
 			if call <= 2 {
 				if err := os.WriteFile(path, []byte(mtu([]string{"1500", "1400"}[call-1])), 0o644); err != nil {
@@ -523,13 +596,13 @@ func TestTheOwnersWriteIsNotLostToARemoval(t *testing.T) {
 	if types(got) != "aws-cni egress-cni portmap" || got[0]["mtu"] != "1500" {
 		t.Errorf("the chain is %q with mtu %v", types(got), got[0]["mtu"])
 	}
-	if *exchanges != 2 {
-		t.Errorf("a file was put in place %d times, want twice", *exchanges)
+	if *exchanges != 1 {
+		t.Errorf("a file was put in place %d times, want once", *exchanges)
 	}
 }
 
-// What its owner wrote meanwhile may be something the plugin has no place in. It is the
-// newest there is all the same, and goes back in place as it was written.
+// What its owner wrote meanwhile may be something the plugin has no place in. It is back
+// in its place as it was written: the very file, not a copy of what it held.
 func TestTheOwnersWriteGoesBackAsItIs(t *testing.T) {
 	other := strings.ReplaceAll(awsConf, `"type": "aws-cni"`, `"type": "some-cni"`)
 	n := newNode(t)
@@ -540,6 +613,10 @@ func TestTheOwnersWriteGoesBackAsItIs(t *testing.T) {
 			n.write(file, other)
 		}
 	})
+	before, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
 	i := n.installer(nil)
 	i.Ensure()
 	if ok, why := i.Installed(); ok || !strings.Contains(why, "no aws-cni plugin") {
@@ -548,27 +625,31 @@ func TestTheOwnersWriteGoesBackAsItIs(t *testing.T) {
 	if got := n.read(file); got != other {
 		t.Errorf("what the owner wrote is not what is in place:\n%s", got)
 	}
-	if *exchanges != 2 {
-		t.Errorf("a file was put in place %d times, want twice", *exchanges)
+	if after, err := os.Stat(file); err != nil || !os.SameFile(before, after) {
+		t.Errorf("the file in place is not the one its owner wrote into: %v", err)
+	}
+	if *exchanges != 1 {
+		t.Errorf("a file was put in place %d times, want once", *exchanges)
 	}
 	if left := n.staged(); len(left) != 0 {
 		t.Errorf("left behind: %q", left)
 	}
 }
 
-// An owner that writes each time its file is replaced is not kept up with for ever, and
-// one that never finishes its file is not waited for for ever. What is in place then is a
-// whole configuration, and the next look starts from there.
+// An owner that writes each time its file is about to be replaced is not kept up with for
+// ever, and one that never finishes its file is not waited for for ever. What is in place
+// then is its owner's file with its owner's last word, and the next look starts from there.
 func TestAnOwnerThatDoesNotLetGo(t *testing.T) {
 	settlePatience = 200 * time.Millisecond
 	defer func() { settlePatience = 5 * time.Second }()
 	for name, tc := range map[string]struct {
 		owner func(path string, call int) error
 		why   string
+		left  string
 	}{
 		"writes each time": {func(path string, call int) error {
 			return os.WriteFile(path, []byte(mtu(fmt.Sprint(1500+call))), 0o644)
-		}, "each time"},
+		}, "each time", mtu(fmt.Sprint(1500 + exchangeRounds))},
 		"never finishes": {func(path string, call int) error {
 			if call > 1 {
 				return nil
@@ -580,12 +661,16 @@ func TestAnOwnerThatDoesNotLetGo(t *testing.T) {
 			defer f.Close()
 			_, err = f.WriteString(awsConf[:len(awsConf)/2])
 			return err
-		}, "lost until it writes again"},
+		}, "not JSON", awsConf[:len(awsConf)/2]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := newNode(t)
 			file := n.file("10-aws.conflist")
 			n.write(file, awsConf)
+			before, err := os.Stat(file)
+			if err != nil {
+				t.Fatal(err)
+			}
 			during(t, func(call int) {
 				if err := tc.owner(file, call); err != nil {
 					t.Error(err)
@@ -598,19 +683,143 @@ func TestAnOwnerThatDoesNotLetGo(t *testing.T) {
 			if ok, why := i.Installed(); ok || !strings.Contains(why, tc.why) {
 				t.Errorf("installed %v: %q, want it to say %q", ok, why, tc.why)
 			}
-			if got := types(n.plugins(file)); got != "aws-cni egress-cni portmap fqdn-egress" {
-				t.Errorf("what is in place is the chain %q", got)
+			if got := n.read(file); got != tc.left {
+				t.Errorf("what is in place is not what its owner wrote last:\n%s", got)
+			}
+			if after, err := os.Stat(file); err != nil || !os.SameFile(before, after) {
+				t.Errorf("the file in place is not its owner's: %v", err)
 			}
 			if left := n.staged(); len(left) != 0 {
 				t.Errorf("left behind: %q", left)
 			}
-			// The owner is done, or gone: the next look finds a configuration to go by.
+			// The owner is done: the next look finds a configuration to go by.
 			beforeExchange = func() {}
+			n.write(file, mtu("1400"))
 			i.Ensure()
 			if ok, why := i.Installed(); !ok {
 				t.Errorf("not installed afterwards: %s", why)
 			}
+			if got := n.plugins(file); types(got) != "aws-cni egress-cni portmap fqdn-egress" || got[0]["mtu"] != "1400" {
+				t.Errorf("afterwards the chain is %q with mtu %v", types(got), got[0]["mtu"])
+			}
 		})
+	}
+}
+
+// A configuration that is a link to a file elsewhere is not replaced by a file: whoever
+// made the link would go on writing where it leads. And one that would be too large to be
+// read again with the plugin's entry in it is left as it is.
+func TestWhatIsNotEditedInPlace(t *testing.T) {
+	t.Run("a link", func(t *testing.T) {
+		n := newNode(t)
+		target := filepath.Join(n.t.TempDir(), "current.conflist")
+		n.write(target, awsConf)
+		if err := os.Symlink(target, n.file("10-aws.conflist")); err != nil {
+			t.Fatal(err)
+		}
+		i := n.installer(nil)
+		i.Ensure()
+		if ok, why := i.Installed(); ok || !strings.Contains(why, "not a regular file") {
+			t.Errorf("installed %v: %q", ok, why)
+		}
+		if info, err := os.Lstat(n.file("10-aws.conflist")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the link is no link any more: %v", err)
+		}
+		if n.read(target) != awsConf {
+			t.Error("what the link leads to was changed")
+		}
+	})
+	t.Run("too large with the entry", func(t *testing.T) {
+		n := newNode(t)
+		almost := `{"cniVersion":"0.4.0","name":"aws-cni","pad":"` + strings.Repeat("x", maxConf-100) + `","plugins":[{"type":"aws-cni"}]}`
+		if len(almost) > maxConf {
+			t.Fatalf("the test's configuration is %d bytes", len(almost))
+		}
+		n.write(n.file("10-aws.conflist"), almost)
+		i := n.installer(nil)
+		i.Ensure()
+		if ok, why := i.Installed(); ok || !strings.Contains(why, "would be larger than") {
+			t.Errorf("installed %v: %q", ok, why)
+		}
+		if n.read(n.file("10-aws.conflist")) != almost {
+			t.Error("it was changed")
+		}
+	})
+}
+
+// A watch on a directory that is deleted or moved away is over, and says so: the kernel
+// reports that in an event, after which there is nothing to read, for ever.
+func TestAWatchSaysWhenItIsOver(t *testing.T) {
+	for name, away := range map[string]func(dir string) error{
+		"deleted":    os.Remove,
+		"moved away": func(dir string) error { return os.Rename(dir, dir+".old") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "net.d")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			changes, stop, err := watch(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			if err := away(dir); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.After(10 * time.Second)
+			for {
+				select {
+				case _, open := <-changes:
+					if !open {
+						return
+					}
+				case <-deadline:
+					t.Fatal("the watch goes on though its directory is gone")
+				}
+			}
+		})
+	}
+}
+
+// A directory that is deleted and made again is another one to the kernel. The installer
+// notices that its watch is over and watches the one that is there.
+func TestTheDirectoryIsMadeAgain(t *testing.T) {
+	n := newNode(t)
+	file := n.file("10-aws.conflist")
+	n.write(file, awsConf)
+	i := n.installer(nil)
+	// By the clock only where there is nothing to watch.
+	i.lookWatching, i.lookBlind = time.Hour, 20*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { i.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	has := func() bool {
+		b, err := os.ReadFile(file)
+		return err == nil && bytes.Contains(b, []byte(`"fqdn-egress"`))
+	}
+	soon := func(what string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !has(); time.Sleep(2 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the entry is not there", what)
+			}
+		}
+	}
+	soon("at the start")
+	if err := os.RemoveAll(n.conf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(n.conf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n.write(file, awsConf)
+	soon("in the directory that was made again")
+	// And from then on it is told again, not looking by the clock.
+	for round := 0; round < 3; round++ {
+		n.write(file, awsConf)
+		soon("after the CNI wrote its configuration in the new directory")
 	}
 }
 
@@ -734,8 +943,8 @@ func TestRemove(t *testing.T) {
 // A chain that names a binary that is not there fails every pod of its node. So the
 // binary stays wherever a chain may name it.
 func TestRemoveKeepsTheBinaryWhileAChainMayNameIt(t *testing.T) {
-	unchainPatience = 200 * time.Millisecond
-	defer func() { unchainPatience = 2 * time.Second }()
+	settlePatience = 200 * time.Millisecond
+	defer func() { settlePatience = 5 * time.Second }()
 	for name, spoil := range map[string]func(n *node) string{
 		// Its owner is halfway through writing it, and stays there.
 		"a chain that is half written": func(n *node) string {
@@ -746,6 +955,13 @@ func TestRemoveKeepsTheBinaryWhileAChainMayNameIt(t *testing.T) {
 		// Somebody's, and no telling what it would name if it could be read.
 		"another chain that cannot be read": func(n *node) string {
 			n.write(n.file("50-other.conflist"), `{"plugins": [`)
+			return n.conf
+		},
+		// On the host it may lead to a chain; from where the agent looks, it leads nowhere.
+		"a chain that is a link the agent cannot follow": func(n *node) string {
+			if err := os.Symlink("../elsewhere/current.conflist", n.file("05-linked.conflist")); err != nil {
+				n.t.Fatal(err)
+			}
 			return n.conf
 		},
 		"chains that cannot be listed": func(n *node) string {
@@ -851,26 +1067,33 @@ func TestRemoveSeesAnEntryThatCameBack(t *testing.T) {
 	}
 }
 
-// The plugin's name as another writer may spell it.
-func TestRemoveReadsTheNameAsJSON(t *testing.T) {
-	n := newNode(t)
-	n.write(n.file("10-aws.conflist"), `{"cniVersion": "0.4.0", "name": "aws-cni", "plugins": [
-		{"type": "aws-cni"}, {"type": "fqdn\u002degress", "dir": "/run/fqdn-egress"}]}`)
-	n.write(filepath.Join(n.bin, Type), "the plugin")
-	removed, err := Remove(context.Background(), n.bin, n.conf, "", 0)
-	if err != nil || len(removed) != 2 {
-		t.Fatalf("removed %q, error %v", removed, err)
-	}
-	if got := types(n.plugins(n.file("10-aws.conflist"))); got != "aws-cni" {
-		t.Errorf("the chain is %q", got)
+// The plugin's entry as another writer may spell it, and as the runtime reads it all the
+// same: the value in escapes, the key in any case.
+func TestRemoveReadsTheEntryAsTheRuntimeDoes(t *testing.T) {
+	for name, entry := range map[string]string{
+		"an escape in the value": `{"type": "fqdn\u002degress", "dir": "/run/fqdn-egress"}`,
+		"a capital in the key":   `{"Type": "fqdn-egress", "dir": "/run/fqdn-egress"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newNode(t)
+			n.write(n.file("10-aws.conflist"), `{"cniVersion": "0.4.0", "name": "aws-cni", "plugins": [{"type": "aws-cni"}, `+entry+`]}`)
+			n.write(filepath.Join(n.bin, Type), "the plugin")
+			removed, err := Remove(context.Background(), n.bin, n.conf, "", 0)
+			if err != nil || len(removed) != 2 {
+				t.Fatalf("removed %q, error %v", removed, err)
+			}
+			if got := types(n.plugins(n.file("10-aws.conflist"))); got != "aws-cni" {
+				t.Errorf("the chain is %q", got)
+			}
+		})
 	}
 }
 
 // An agent that goes on without the plugin keeps at it until the plugin is off its node,
 // and says why it is not yet.
 func TestARemoverKeepsAtIt(t *testing.T) {
-	unchainPatience = 50 * time.Millisecond
-	defer func() { unchainPatience = 2 * time.Second }()
+	settlePatience = 50 * time.Millisecond
+	defer func() { settlePatience = 5 * time.Second }()
 	n := newNode(t)
 	file := n.file("10-aws.conflist")
 	n.write(file, awsConf)

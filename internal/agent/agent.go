@@ -76,7 +76,7 @@ type Agent struct {
 	owners   map[int]string                       // interface index → the pod in state that has it
 	told     map[string]string                    // the last warning each pod got, by namespace/name
 	lost     map[string]lostPod                   // pods with rules and an address whose interface cannot be found
-	expected map[string]expectedAddr              // addresses the CNI gave pods that the API does not show yet
+	given    map[string]givenAddr                 // the address the CNI gave each pod's sandbox last
 	unsure   map[string]failedPod                 // pods whose last reconcile failed
 	usage    datapath.Usage
 	swept    time.Time
@@ -87,45 +87,49 @@ type Agent struct {
 }
 
 // lostPod is a pod without an interface, and since when.
-// expectedAddr is the address the CNI gave a pod's sandbox, by its plugin's word, and the
-// address the API showed for the pod at that time, which is the one it stands in for.
-type expectedAddr struct {
+// givenAddr is the address the CNI gave a pod's sandbox, by its plugin's word.
+type givenAddr struct {
 	uid  types.UID
 	addr netip.Addr
-	over netip.Addr
 }
 
 // Expect notes the address the CNI gave a pod's sandbox that is being made. The API shows a
 // pod's address only once its sandbox is up, and for a pod whose sandbox is made again it
-// shows the address of the one before until then: going by that, the new interface would
-// not pass for the pod's. A pod the API shows no address for is found by its interface's
-// name alone, as ever, and needs no such word.
+// shows the address of the one before until then: going by that alone, the new interface
+// would not pass for the pod's.
 func (a *Agent) Expect(key string, pod *corev1.Pod, addr netip.Addr) {
-	addr, api := addr.Unmap(), podIP(pod)
+	addr = addr.Unmap()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !addr.Is4() || !api.IsValid() || api == addr {
-		delete(a.expected, key)
+	if !addr.Is4() {
+		delete(a.given, key)
 		return
 	}
-	a.expected[key] = expectedAddr{uid: pod.UID, addr: addr, over: api}
+	a.given[key] = givenAddr{uid: pod.UID, addr: addr}
 }
 
-// addressOf is the address to find a pod's interface by: the API's, unless the CNI has
-// given the pod another that the API has not caught up with. The CNI's word holds for as
-// long as the API shows what it showed when the word was given: whatever it shows next is
-// newer. Called with a.mu held.
-func (a *Agent) addressOf(key string, pod *corev1.Pod) netip.Addr {
+// find looks for a pod's interface: the one of the pod's name, over which the host reaches
+// the pod's address. That address is the API's or, where the API's does not lead there, the
+// one the CNI gave the pod last. Which of the two is the newer cannot be told (the API's
+// word for a pod can be older than the CNI's, and the next sandbox can be made with nobody
+// telling the agent), and need not be: a pod's interface has one name, so neither address
+// can make another interface pass for it. The CNI's word stays for as long as the pod.
+// Called with a.mu held.
+func (a *Agent) find(key string, pod *corev1.Pod) (Link, bool, error) {
 	ip := podIP(pod)
-	exp, ok := a.expected[key]
-	if !ok {
-		return ip
+	link, ok, err := a.links.Find(pod.Namespace, pod.Name, ip)
+	if ok || err != nil {
+		return link, ok, err
 	}
-	if exp.uid != pod.UID || ip != exp.over {
-		delete(a.expected, key)
-		return ip
+	given, known := a.given[key]
+	if known && given.uid != pod.UID {
+		delete(a.given, key)
+		known = false
 	}
-	return exp.addr
+	if !known || given.addr == ip {
+		return Link{}, false, nil
+	}
+	return a.links.Find(pod.Namespace, pod.Name, given.addr)
 }
 
 type lostPod struct {
@@ -154,7 +158,7 @@ func New(log *slog.Logger, dp Dataplane, links Links, events record.EventRecorde
 		owners:   map[int]string{},
 		told:     map[string]string{},
 		lost:     map[string]lostPod{},
-		expected: map[string]expectedAddr{},
+		given:    map[string]givenAddr{},
 		unsure:   map[string]failedPod{},
 
 		lostAfter: 30 * time.Second,
@@ -295,12 +299,9 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 	}
 	if pod == nil {
 		delete(a.told, key)
-		delete(a.expected, key)
+		delete(a.given, key)
 		return false, nil
 	}
-	// The address the pod's interface is found by. Asked for every pod, selected or not:
-	// what the CNI said about an address is put away here when it holds no longer.
-	addr := a.addressOf(key, pod)
 
 	var (
 		rules    policy.Rules
@@ -320,7 +321,7 @@ func (a *Agent) Reconcile(key string, pod *corev1.Pod) (waiting bool, err error)
 		return false, nil
 	}
 
-	link, ok, err := a.links.Find(pod.Namespace, pod.Name, addr)
+	link, ok, err := a.find(key, pod)
 	if err != nil {
 		// Nothing says the interface on record stopped being the pod's, so the rules of
 		// now go to it: a permission that was taken away does not wait for whatever

@@ -129,16 +129,16 @@ func (r *runner) coverNow(ctx context.Context, key string, req cni.Request) (res
 	// No other reconcile and no sweep runs between the look at the pod and the answer.
 	r.turn.Lock()
 	defer r.turn.Unlock()
-	// Its turn may have been long in coming. Nothing is done for a pod whose plugin has
-	// stopped waiting meanwhile: its sandbox may be on its way out already.
-	if ctx.Err() != nil {
-		return unknown("the question was withdrawn"), true
-	}
 	// And the policies the agent holds do not change under the look, nor are they set
 	// aside or taken up again halfway: an agent that is between two sets of them would say
 	// that none selects the pod.
 	r.polMu.Lock()
 	defer r.polMu.Unlock()
+	// Its turn may have been long in coming. Nothing is done for a pod whose plugin has
+	// stopped waiting meanwhile: its sandbox may be on its way out already.
+	if ctx.Err() != nil {
+		return unknown("the question was withdrawn"), true
+	}
 	r.mu.Lock()
 	dropped := r.dropped
 	r.mu.Unlock()

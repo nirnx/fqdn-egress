@@ -340,3 +340,51 @@ func TestServeWaitsForItsRequests(t *testing.T) {
 	close(sp.closed)
 	<-asked
 }
+
+// watcher is a LinkWatcher in the test's hands.
+type watcher struct {
+	events chan LinkEvent
+	placed atomic.Int64
+}
+
+func (w *watcher) Expected(namespace, name string) string { return "eni-" + namespace + "-" + name }
+
+func (w *watcher) Watch(ctx context.Context, f func(LinkEvent), lost func()) {
+	lost()
+	w.placed.Add(1)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-w.events:
+			f(ev)
+		}
+	}
+}
+
+// With a watch on the host's interfaces, a pod gets its programs when its interface
+// appears: nothing else happens to the pod then, the next resync is an hour away, and a
+// pod that waits for its interface is looked at again by the clock only after seconds.
+func TestAnInterfaceThatAppearsIsNoticed(t *testing.T) {
+	f := setup(t)
+	w := &watcher{events: make(chan LinkEvent)}
+	r, _ := node(t, f, func(cfg *RunConfig) { cfg.Watcher = w })
+	soon(t, "the agent has gone over the node and watches the interfaces", func() bool { return r.Ready() && w.placed.Load() == 1 })
+	if on, _ := f.plane.has(11); on {
+		t.Fatal("programs on an interface that is not there")
+	}
+	f.wires.plug("shop/web-1", 11)
+	select {
+	case w.events <- LinkEvent{Name: w.Expected("shop", "web-1"), Index: 11}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nobody listens to the watch")
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if on, names := f.plane.has(11); on && names == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the pod's programs are not on though its interface was reported")
+		}
+	}
+}

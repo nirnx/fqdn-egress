@@ -48,8 +48,9 @@ stalePoliciesAfter: 0s
 # node and adds it to the end of the AWS VPC CNI's chain. For every pod whose sandbox is
 # made, the plugin asks the agent and returns when the programs are on the pod's interface,
 # or when the agent says no policy selects the pod. The runtime starts no container before
-# that, so a pod never reads a DNS answer the programs did not see, also while the agent is
-# being restarted or upgraded: the pod waits for the next one.
+# that, so a pod the agent answers for in time (see timeout) never reads a DNS answer the
+# programs did not see, also while the agent is being restarted or upgraded: the pod waits
+# for the next one.
 #
 # Without it the agent puts the programs on when it sees the interface appear, a moment
 # later; a pod that is quicker, or that starts while no agent runs, is refused what only a
@@ -60,17 +61,19 @@ cni:
   # one rollout. The agent then takes the plugin off its node, for which it still mounts
   # the directories, and is ready once it is off. Without that the entry stays in the
   # nodes' CNI configuration until the VPC CNI next starts there, asking for an agent that
-  # no longer answers it: nothing waits for that, and nothing is tidy. Back to false after.
+  # no longer answers it: a pod's start waits a second for that at most once two minutes
+  # have passed, and nothing is tidy. Back to false after.
   remove: false
   # The host's directories of CNI plugins and of CNI configurations, and a directory the
-  # agent and the plugin share. The agent mounts the three and writes to them.
+  # agent and the plugin share. The agent mounts the three and writes to them. An upgrade
+  # that takes the plugin off (remove, cleanup) has to name the same ones.
   binDir: /opt/cni/bin
   confDir: /etc/cni/net.d
   runDir: /run/fqdn-egress
   # The longest a pod's start waits for the agent, up to two minutes. A pod the agent did
   # not vouch for in that time starts all the same, as it would without the plugin, and the
   # agent says so in its log and counts it (fqdn_egress_cni_unanswered_total). An agent
-  # that has shown no sign of life for two minutes is not waited for.
+  # that has shown no sign of life for two minutes is given a second.
   timeout: 10s
 
 # The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.

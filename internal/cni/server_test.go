@@ -330,8 +330,15 @@ func TestNotesAreNeitherLostNorDoubled(t *testing.T) {
 		go func() {
 			defer writing.Done()
 			for i := 0; i < each; i++ {
-				if err := Note(path, Missed{Namespace: "shop", Name: fmt.Sprintf("web-%d-%d", w, i), Reason: "nobody answered"}); err != nil {
-					t.Error(err)
+				// A plugin does not wait long for the lock, and with this many at it one
+				// may not get it in time: its note is not left then, and here it tries
+				// again. What counts is that a note that was left is read, and once.
+				note := Missed{Namespace: "shop", Name: fmt.Sprintf("web-%d-%d", w, i), Reason: "nobody answered"}
+				for tries := 0; Note(path, note) != nil; tries++ {
+					if tries == 100 {
+						t.Errorf("the note for %s could not be left", note.Name)
+						break
+					}
 				}
 			}
 		}()
@@ -386,37 +393,51 @@ func TestNotesDoNotWaitForALockForEver(t *testing.T) {
 	}
 }
 
-// A file of notes that cannot be read to its end (a line with no end, as when something
-// else wrote there) is cleared all the same: left as it is, it would be in the way of every
-// note after it, and the plugin would stop writing when it is full.
-func TestNotesThatCannotBeReadAreCleared(t *testing.T) {
+// What is no note in the file of notes (something else wrote there, or a line was cut
+// short) is passed over, however long it is: the notes before it and after it are taken,
+// and the file is cleared.
+func TestWhatIsNoNoteIsPassedOver(t *testing.T) {
 	path := filepath.Join(t.TempDir(), MissedFile)
-	if err := Note(path, Missed{Namespace: "shop", Name: "web-1", Reason: "nobody answered"}); err != nil {
+	note := func(name string) {
+		t.Helper()
+		if err := Note(path, Missed{Namespace: "shop", Name: name, Reason: "nobody answered"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scribble := func(s string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	note("web-1")
+	scribble(strings.Repeat("x", 100<<10) + "\n")
+	note("web-2")
+	scribble("{\"name\": \n")
+	note("web-3")
+	scribble(strings.Repeat("y", 70<<10))
+	var names []string
+	take := func(notes []Missed) {
+		for _, n := range notes {
+			names = append(names, n.Name)
+		}
+	}
+	if err := Drain(path, take); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(strings.Repeat("x", 100<<10)); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	var notes []Missed
-	take := func(m []Missed) { notes = append(notes, m...) }
-	if err := Drain(path, take); err == nil {
-		t.Error("a line without an end passed for notes")
-	}
-	if len(notes) != 1 || notes[0].Name != "web-1" {
-		t.Errorf("the note before it came back as %+v", notes)
+	if got := strings.Join(names, " "); got != "web-1 web-2 web-3" {
+		t.Errorf("the notes taken are %q", got)
 	}
 	if st, err := os.Stat(path); err != nil || st.Size() != 0 {
 		t.Errorf("the file was not cleared: %v, %v", st, err)
 	}
-	if err := Note(path, Missed{Namespace: "shop", Name: "web-2", Reason: "nobody answered"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := Drain(path, take); err != nil || len(notes) != 2 || notes[1].Name != "web-2" {
-		t.Errorf("after that: %+v, %v", notes, err)
+	note("web-4")
+	if err := Drain(path, take); err != nil || len(names) != 4 || names[3] != "web-4" {
+		t.Errorf("after that: %q, %v", names, err)
 	}
 }

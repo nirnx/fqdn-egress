@@ -193,18 +193,27 @@ const maxMissed = 256 << 10
 
 // locked takes a file's lock for the time of a note: the plugin writes one with it held, and
 // the agent reads the notes and clears them with it held, so a note is in the file before
-// that or after it, whole. Neither side waits long for the other: a plugin holds a pod's
-// start, and what holds the lock may be a process that is going nowhere.
-func locked(f *os.File) error {
-	var err error
-	for try := 0; try < 50; try++ {
-		if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+// that or after it, whole. Neither side waits long for the other, and the plugin least: it
+// holds a pod's start, and what holds the lock may be a process that is going nowhere.
+func locked(f *os.File, patience time.Duration) error {
+	deadline := time.Now().Add(patience)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
 			return nil
 		}
-		time.Sleep(20 * time.Millisecond)
+		if time.Now().After(deadline) {
+			return fmt.Errorf("locking %s: %w", f.Name(), err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return fmt.Errorf("locking %s: %w", f.Name(), err)
 }
+
+// How long the plugin and the agent wait for the notes' lock.
+const (
+	notePatience  = 100 * time.Millisecond
+	drainPatience = time.Second
+)
 
 // Note leaves a line for the agent about a pod that started without its word. The plugin
 // has no other place to say so: what it prints is read only when it fails. A note that
@@ -219,7 +228,7 @@ func Note(path string, m Missed) error {
 		return err
 	}
 	defer f.Close()
-	if err := locked(f); err != nil {
+	if err := locked(f, notePatience); err != nil {
 		return err
 	}
 	if st, err := f.Stat(); err != nil || st.Size() > maxMissed {
@@ -230,7 +239,8 @@ func Note(path string, m Missed) error {
 }
 
 // Drain hands take the notes the plugin left, and clears them once take has returned: a
-// note is taken at least once, and twice only if the agent stopped in between.
+// note is taken at least once, and twice only if the agent stopped in between or the file
+// could not be cleared. A line that is no note is passed over and cleared with the rest.
 func Drain(path string, take func([]Missed)) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -240,22 +250,27 @@ func Drain(path string, take func([]Missed)) error {
 		return err
 	}
 	defer f.Close()
-	if err := locked(f); err != nil {
+	if err := locked(f, drainPatience); err != nil {
 		return err
 	}
 	var notes []Missed
-	lines := bufio.NewScanner(io.LimitReader(f, 2*maxMissed))
-	for lines.Scan() {
+	lines := bufio.NewReader(io.LimitReader(f, 2*maxMissed))
+	for {
+		line, err := lines.ReadBytes('\n')
 		var m Missed
-		if json.Unmarshal(lines.Bytes(), &m) == nil && m.Name != "" {
+		if json.Unmarshal(line, &m) == nil && m.Name != "" {
 			notes = append(notes, m)
 		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// Nothing is taken and nothing cleared: the next time finds all of it.
+			return err
+		}
 	}
-	// What cannot be read as notes is cleared with the rest: left there, it would be in the
-	// way of every note after it.
-	unread := lines.Err()
 	if len(notes) > 0 {
 		take(notes)
 	}
-	return errors.Join(unread, f.Truncate(0))
+	return f.Truncate(0)
 }

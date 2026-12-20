@@ -75,7 +75,7 @@ func NewMetrics(version string, opts datapath.Options) *Metrics {
 	}, []string{"result"})
 	m.cniSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "fqdn_egress_cni_request_seconds",
-		Help:    "How long a pod's start waited for the agent's answer to the CNI plugin.",
+		Help:    "How long the agent took over a question of the CNI plugin, from receiving it to its answer. The time a pod waited for an agent to be there is not in it.",
 		Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30},
 	})
 	m.cniMissed = prometheus.NewCounter(prometheus.CounterOpts{
