@@ -117,15 +117,10 @@ func TestThePluginFollowsTheVPCCNI(t *testing.T) {
 	n := newNode(t)
 	n.write(n.file("10-aws.conflist"), awsConf)
 	i := n.installer(nil)
-	changed := 0
-	i.Changed = func() { changed++ }
 	i.Ensure()
 
 	if ok, where := i.Installed(); !ok || where != n.file("10-aws.conflist") {
 		t.Fatalf("installed %v in %q", ok, where)
-	}
-	if changed != 1 {
-		t.Errorf("told of a change %d times, want once", changed)
 	}
 	got := n.plugins(n.file("10-aws.conflist"))
 	if types(got) != "aws-cni egress-cni portmap fqdn-egress" {
@@ -302,8 +297,6 @@ func TestTheFirstConfigurationCounts(t *testing.T) {
 func TestAConfigurationThatAppears(t *testing.T) {
 	n := newNode(t)
 	i := n.installer(nil)
-	changed := 0
-	i.Changed = func() { changed++ }
 	i.Ensure()
 	if ok, _ := i.Installed(); ok {
 		t.Fatal("installed with no configuration")
@@ -314,15 +307,15 @@ func TestAConfigurationThatAppears(t *testing.T) {
 	}
 	n.write(n.file("10-aws.conflist"), awsConf)
 	i.Ensure()
-	if ok, _ := i.Installed(); !ok || changed != 1 {
-		t.Fatalf("installed %v, told of %d changes", ok, changed)
+	if ok, _ := i.Installed(); !ok {
+		t.Fatal("not installed once there is a configuration")
 	}
 	if err := os.Remove(n.file("10-aws.conflist")); err != nil {
 		t.Fatal(err)
 	}
 	i.Ensure()
-	if ok, _ := i.Installed(); ok || changed != 2 {
-		t.Fatalf("installed %v after the configuration went, told of %d changes", ok, changed)
+	if ok, _ := i.Installed(); ok {
+		t.Fatal("installed after the configuration went")
 	}
 }
 

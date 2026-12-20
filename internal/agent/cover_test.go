@@ -546,14 +546,13 @@ func TestCoverEndsWithTheAgent(t *testing.T) {
 	r.Wait()
 }
 
-// With the plugin, an agent whose plugin is not in the chain is not ready, and its node
-// keeps the startup taint: pods that start there would not wait for it.
+// With the plugin, an agent whose plugin is not in the chain is not ready: pods that start
+// on its node would not wait for it, and a rollout stops there.
 func TestThePluginIsPartOfBeingReady(t *testing.T) {
 	f := setup(t)
 	f.wires.plug("shop/web-1", 11)
 	var installed atomic.Bool
-	r, kube := node(t, f, func(cfg *RunConfig) {
-		cfg.StartupTaint = notReady
+	r, _ := node(t, f, func(cfg *RunConfig) {
 		cfg.Installed = func() (bool, string) {
 			if installed.Load() {
 				return true, "/etc/cni/net.d/10-aws.conflist"
@@ -561,22 +560,11 @@ func TestThePluginIsPartOfBeingReady(t *testing.T) {
 			return false, "no CNI configuration yet"
 		}
 	})
-	if _, err := kube.CoreV1().Nodes().Create(context.Background(), nodeWith(notReady, "other"), metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
 	soon(t, "every pod gone over", r.Ready)
 	if why := r.NotReady(); !strings.Contains(why, "no CNI configuration yet") {
 		t.Errorf("not ready because %q", why)
 	}
-	r.Kick()
-	time.Sleep(300 * time.Millisecond)
-	if got := taintsOf(t, kube); len(got) != 2 {
-		t.Fatalf("the taints are %v while the plugin is not in the chain", got)
-	}
-
 	installed.Store(true)
-	r.Kick()
-	soon(t, "the startup taint is gone", func() bool { return len(taintsOf(t, kube)) == 1 })
 	if why := r.NotReady(); why != "" {
 		t.Errorf("not ready because %q", why)
 	}

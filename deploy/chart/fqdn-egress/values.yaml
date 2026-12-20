@@ -77,19 +77,6 @@ cni:
   # Ignore, an agent that has not run for two minutes is not waited for at all.
   failurePolicy: Ignore
 
-# The key of a startup taint: the agent takes it off its own node once it covers the node
-# (pods and policies read, every selected pod with its programs, the interfaces watched,
-# and with cni.enabled the plugin in the node's CNI configuration). On a node that has just
-# joined, pods can start before the agent's pod does: before its first round, and before
-# the CNI plugin is in the chain. Nodes that join with this taint take no pod before that.
-# The taint has to be put on the nodes where they are made, for instance with Karpenter in
-# the NodePool:
-#   startupTaints: [{key: fqdn-egress.nirnx.github.io/agent-not-ready, effect: NoSchedule}]
-# and the same key goes here. A pod that tolerates every taint (most DaemonSets) lands
-# anyway. With a key, the agent's account may get and patch nodes, all of them: RBAC cannot
-# name the one. Empty: nodes are left alone and the account has no right on them.
-startupTaint: ""
-
 # The host's BPF file system. The agent keeps its maps in <bpffs>/fqdn-egress.
 bpffs: /sys/fs/bpf
 

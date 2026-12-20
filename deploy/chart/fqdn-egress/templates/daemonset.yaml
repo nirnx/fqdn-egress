@@ -1,3 +1,8 @@
+{{- /* A value of the 1.2 chart. An agent of today leaves the taint where it is, and a
+     node that joins with it would take no pod: better no release than that one. */}}
+{{- if .Values.startupTaint }}
+{{- fail "startupTaint is gone: the agent no longer takes a taint off its node, so a node that joins with one would take no pod. Take the startup taint off your node pools and remove the value. What holds a pod's start for the agent now is the CNI plugin (cni.enabled)." }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -68,9 +73,6 @@ spec:
                    too: `helm upgrade --reuse-values` knows only the values of the release it
                    upgrades, and an empty flag would stop the agent on every node. */}}
             - -stale-policies-after={{ .Values.stalePoliciesAfter | default "0s" }}
-            {{- with .Values.startupTaint }}
-            - -startup-taint={{ . }}
-            {{- end }}
             {{- if $hostDirs }}
             - -cni-bin-dir=/host/cni/bin
             - -cni-conf-dir=/host/cni/etc/{{ base $confDir }}

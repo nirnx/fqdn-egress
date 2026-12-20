@@ -162,9 +162,10 @@ name**. It does not look at TLS or HTTP.
   programs are on. A client that does not try again fails. With the CNI plugin
   (`cni.enabled`) a pod's start waits for the programs, so this does not happen while the
   plugin is in the node's CNI configuration: see [Pods that start](#pods-that-start).
-  Without it the agent puts the programs on a moment after the interface appears, and a
-  pod can be faster, above all while the agent is being restarted and on a node that has
-  just joined.
+  That leaves a node that has just joined, for as long as the agent has not started
+  there: see [Nodes that join](#nodes-that-join). Without the plugin the agent puts the
+  programs on a moment after the interface appears, and a pod can be faster, above all
+  while the agent is being restarted and on a node that has just joined.
 - A policy has to be there before the pods it selects. A pod that no policy selects when
   it starts is not held back for one that may come; when the policy comes, the pod gets
   its programs then, and what it looked up before that was not read.
@@ -234,7 +235,6 @@ Values worth knowing (`deploy/chart/fqdn-egress/values.yaml` has all of them):
 | `cni.timeout` | `10s` | The longest a pod's start waits for the agent |
 | `cni.failurePolicy` | `Ignore` | What becomes of a pod the agent did not vouch for in that time: `Ignore` lets it start, `Fail` has the kubelet try again |
 | `cni.remove` | `false` | With `cni.enabled: false`, for one rollout: every agent takes the plugin off its node. The way to turn the plugin off |
-| `startupTaint` | none | The key of a taint the agent takes off its own node once it is ready there: see [Nodes that join](#nodes-that-join) |
 | `limits.*` | 16384 names, 65536 addresses, 65536 flows | Per node. Changing one replaces the maps: open connections end |
 | `port` | `9647` | Metrics and probes on the node's addresses; status for the node itself |
 
@@ -301,17 +301,8 @@ milliseconds for that (`fqdn_egress_cni_request_seconds`).
 
 ### Nodes that join
 
-On a node that has just joined, the agent starts beside everything else, and a pod can
-start before the agent's pod does. The CNI plugin does not close that: the node counts as
-ready for pods when the VPC CNI has written its configuration, and the plugin is in it
-only once the agent has started there and added it. The agent adds it before it does
-anything else and watches for the configuration to appear, and the kubelet looks for a
-ready network every five seconds, so an agent that runs by then is first as a rule; one
-whose image is still being pulled is not. Three things are done about it.
-
-With the plugin, a pod whose sandbox is made once the entry is in the configuration
-waits for the agent's first round, for up to `cni.timeout`; what happens to it after that
-is `cni.failurePolicy`'s to say.
+On a node that has just joined, the agent starts beside everything else. Two things make
+it early enough as a rule, and one case stays open.
 
 The agent does not wait for a connection that will never be answered. It runs on the host's
 network and talks to the API through its Service address, which leads nowhere until
@@ -322,51 +313,28 @@ second, and reads the API as soon as one is answered; when it had to wait, `the 
 answers` in its log says for how long. After 15 seconds without an answer it reads the API
 anyway and leaves the waiting to the client.
 
-A startup taint keeps pods away until the agent is there, which is the one thing that
-makes a new node safe whatever starts first. Make new nodes join with a taint and give the
-chart its key: the agent takes the taint off its own node when it covers the node, which
-is when it has read the pods and the policies, has gone over every pod of the node, none
-of those a policy selects is without its programs (pods on the host's network have no
-interface of their own and do not count), its watch on the host's interfaces is in
-place, and with `cni.enabled` its plugin is in the node's CNI configuration. With
-Karpenter:
+With the plugin, the agent puts the binary in place before it does anything else and
+waits for the VPC CNI to write its configuration: the entry is in it some milliseconds
+after that. The kubelet lets pods on the pod network start once it has seen a ready
+network, which it looks for every five seconds. A pod whose sandbox is made from then on
+waits for the agent's first round, for up to `cni.timeout`; what becomes of it after that
+is `cni.failurePolicy`'s to say.
 
-```yaml
-# in the NodePool
-spec:
-  template:
-    spec:
-      startupTaints:
-        - key: fqdn-egress.nirnx.github.io/agent-not-ready
-          effect: NoSchedule
-```
+What stays open: the node counts as ready for pods when the VPC CNI has written its
+configuration, whether or not the agent runs yet. A pod whose sandbox is made on a new
+node before the agent's process has started there (its image is still being pulled, its
+pod was not scheduled first) starts as pods did before there was a plugin: it gets its
+programs when the agent comes, and what it looked up before that was not read. On a node
+in a trial the agent's process ran 2.5 seconds before the VPC CNI's, had gone over the
+node 0.8 seconds after it started, and the first pod on the pod network started 8 seconds
+after that; nothing makes that order certain. The agent's image is small, and a node that
+has it sooner is a node where the agent is first.
 
-```yaml
-# in the chart's values
-startupTaint: fqdn-egress.nirnx.github.io/agent-not-ready
-```
-
-- The nodes have to register with the taint (Karpenter's `startupTaints`, the kubelet's
-  `--register-with-taints`): one that is put on later leaves the gap open.
-- Set the value before the taint, or together with it: an agent that was not given the key
-  leaves the taint where it is, and such a node takes no pod.
-- A node keeps the taint while a pod on it that a policy selects is without its programs
-  (its interface is not there yet, or the programs could not be attached), until the
-  policies have been read once, while they are set aside (`stalePoliciesAfter`), and while
-  the agent may not change nodes. A failure is in the agent's log; the agent looks again
-  whenever it has gone over a pod and at every resync.
-- Each agent takes the taint off once. One that is put back later stays until the agent on
-  that node is started again.
-- What the taint buys is that the agent is there first. A pod that lands afterwards gets
-  its programs as on any node: with the CNI plugin before it starts, without it when its
-  interface appears, which in the trials was some tens of milliseconds later and before
-  the pod's containers started.
-- Pods that tolerate every taint, as most DaemonSets do, are not held back: for them the
-  plugin and the agent's quick start are all there is.
-- With the value set, the agent's account may `get` and `patch` nodes, all of them, since
-  RBAC cannot name an agent's own node: whoever has that account's token can change any
-  node's labels, annotations and taints. Without the value, and while `cleanup` is set, it
-  has no right on nodes.
+The chart of 1.2 had `startupTaint` for this: nodes joined with a taint, and the agent
+took it off once it covered its node. It is gone, and so is the agent's right to change
+nodes. The chart refuses a release that still sets the value: an agent of today would
+leave the taint where it is, and such a node would take no pod. Take the taint off the
+node pools before the upgrade.
 
 ## Operate
 

@@ -20,13 +20,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/nirnx/fqdn-egress/internal/policy"
@@ -44,10 +42,9 @@ type LinkEvent struct {
 type LinkWatcher interface {
 	// Expected is the name a pod's interface should have, or "" when there is no telling.
 	Expected(namespace, name string) string
-	// Watch calls f for every change until ctx ends. It calls up(true) once the watch is
-	// in place, and each time it is again after a break: changes may have been missed
-	// before that. It calls up(false) when the watch broke.
-	Watch(ctx context.Context, f func(LinkEvent), up func(bool))
+	// Watch calls f for every change until ctx ends, and lost each time the watch is put
+	// in place, at first and after a break: changes may have been missed before that.
+	Watch(ctx context.Context, f func(LinkEvent), lost func())
 }
 
 type RunConfig struct {
@@ -69,13 +66,9 @@ type RunConfig struct {
 	// rules, a connection opened before that is never answered, and the client would wait
 	// half a minute for it before it tried another. Nil: the API is asked at once.
 	Reach func(context.Context) error
-	// StartupTaint is the key of a taint the agent takes off its own node once it is ready
-	// and watching for new pods, so that nodes which join with that taint take no pod
-	// before the agent can put its programs on it. Empty: the node is left as it is.
-	StartupTaint string
 	// Installed reports whether the CNI plugin is in the node's CNI configuration, and if
-	// not, why. Given it, the agent is not ready and the startup taint stays until it is:
-	// the plugin is what holds a pod's start for the agent. Nil: there is no plugin.
+	// not, why. Given it, the agent is not ready until it is: the plugin is what holds a
+	// pod's start for the agent. Nil: there is no plugin.
 	Installed func() (bool, string)
 
 	// reachFor stands in for reachPatience in tests.
@@ -94,8 +87,6 @@ const (
 	// being answered (a slow resolver, a name with several addresses of which the first is
 	// dead) must not keep the agent from an API its client would reach.
 	reachPatience = 15 * time.Second
-	// The pause after the node could not be read or patched, before it is tried again.
-	taintPause = time.Second
 )
 
 // settled is how long the watch on the policies has to go without failing before it counts
@@ -123,17 +114,6 @@ type runner struct {
 	// one before it, and a sweep never takes away what was put on a pod it had not
 	// listed yet.
 	turn sync.Mutex
-
-	// The startup taint. watching: the watch on the host's interfaces is in place, so the
-	// interface of a pod that lands on the node now is seen. working: the worker has a pod
-	// or a sweep in hand. untainted: the node carries the taint no more, or never did.
-	// taintKick asks for another look, and policiesRead says the policies have been read
-	// once.
-	watching     atomic.Bool
-	working      atomic.Int32
-	untainted    atomic.Bool
-	taintKick    chan struct{}
-	policiesRead func() bool
 
 	mu       sync.Mutex
 	expected map[string]string    // interface name → pod
@@ -200,12 +180,11 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](200*time.Millisecond, 30*time.Second),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "pods"}),
-		done:      make(chan struct{}),
-		taintKick: make(chan struct{}, 1),
-		expected:  map[string]string{},
-		waiting:   map[string]bool{},
-		appeared:  map[string]time.Time{},
-		failing:   map[string]bool{},
+		done:     make(chan struct{}),
+		expected: map[string]string{},
+		waiting:  map[string]bool{},
+		appeared: map[string]time.Time{},
+		failing:  map[string]bool{},
 	}
 
 	factory := informers.NewSharedInformerFactoryWithOptions(cfg.Kube, 0,
@@ -235,7 +214,6 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.policiesRead = policyHandler.HasSynced
 
 	probed := make(chan struct{})
 	go func() {
@@ -301,28 +279,8 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				cfg.Watcher.Watch(ctx, r.linkChanged, func(up bool) {
-					if !up {
-						r.watching.Store(false)
-						return
-					}
-					r.enqueueAll()
-					// Only with the watch in place may pods land here: the interface of one
-					// that is scheduled the moment the taint goes is seen when it appears.
-					r.watching.Store(true)
-					r.kick()
-				})
+				cfg.Watcher.Watch(ctx, r.linkChanged, r.enqueueAll)
 			}()
-		} else {
-			r.watching.Store(true)
-		}
-		if cfg.StartupTaint != "" {
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				r.untainter()
-			}()
-			r.kick()
 		}
 		ticker := time.NewTicker(cfg.Resync)
 		defer ticker.Stop()
@@ -606,7 +564,6 @@ func (r *runner) work() {
 		if shutdown {
 			return
 		}
-		r.working.Add(1)
 		// What is still queued when the agent stops is left for the next one.
 		if r.ctx.Err() == nil {
 			if key == sweepKey {
@@ -616,8 +573,6 @@ func (r *runner) work() {
 			}
 		}
 		r.queue.Done(key)
-		r.working.Add(-1)
-		r.kick()
 	}
 }
 
@@ -759,130 +714,6 @@ func (r *runner) reach() bool {
 		case <-time.After(reachPause):
 		}
 	}
-}
-
-// kick asks for another look at the startup taint. It costs nothing once the taint is gone
-// or when there is none to look for.
-func (r *runner) kick() {
-	if r.cfg.StartupTaint == "" || r.untainted.Load() {
-		return
-	}
-	select {
-	case r.taintKick <- struct{}{}:
-	default:
-	}
-}
-
-// covers reports that a pod which lands on the node now would be covered: the agent has
-// been ready, the watch on the interfaces is in place, the policies have been read and are
-// in force, the worker has nothing in hand or waiting (a pod that a changed policy now
-// selects is among what waits), and as of its last look no pod's programs or rules are
-// missing.
-func (r *runner) covers() bool {
-	if !r.ready.Load() || !r.watching.Load() || !r.policiesRead() || r.queue.Len() > 0 || r.working.Load() > 0 {
-		return false
-	}
-	// With the plugin, it is the plugin that holds a pod's start for the agent: the node
-	// takes pods once it is in the chain.
-	if r.cfg.Installed != nil {
-		if ok, _ := r.cfg.Installed(); !ok {
-			return false
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.swept && !r.dropped && len(r.failing) == 0 && len(r.waiting) == 0
-}
-
-// untainter takes the startup taint off the node when the agent covers it, looking again
-// each time it is kicked: whenever the worker has put down a pod or a sweep, and when the
-// watch on the interfaces is in place. It asks the API on its own time, not the worker's,
-// and after a failure not before taintPause has passed.
-func (r *runner) untainter() {
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-r.taintKick:
-		}
-		if !r.covers() {
-			continue
-		}
-		if r.untaint() {
-			r.untainted.Store(true)
-			return
-		}
-		// Kicks come as fast as pods are gone over: the API is not asked that fast.
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-time.After(taintPause):
-		}
-	}
-}
-
-// untaint takes the startup taint off this node and reports whether the node is without it
-// now: a node that never carried it (a pool that does not set it, an agent that was
-// restarted) is left as it is. Other taints stay; the node is changed only as it was read,
-// so that what another controller changed meanwhile is not undone, and only if the agent
-// still covers the node once it has been read. It is done once by each agent: a taint that
-// is put back later stays until the agent is started again.
-func (r *runner) untaint() bool {
-	key := r.cfg.StartupTaint
-	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
-	defer cancel()
-	nodes := r.cfg.Kube.CoreV1().Nodes()
-	removed, stale := false, false
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		stale = false
-		node, err := nodes.Get(ctx, r.cfg.NodeName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		kept := make([]corev1.Taint, 0, len(node.Spec.Taints))
-		for _, t := range node.Spec.Taints {
-			if t.Key != key {
-				kept = append(kept, t)
-			}
-		}
-		if len(kept) == len(node.Spec.Taints) {
-			return nil
-		}
-		// Reading the node took time: what was true of the agent before may not be now.
-		if !r.covers() {
-			stale = true
-			return nil
-		}
-		// The taints are one list that a patch replaces whole: with the version it was
-		// read at, the API refuses the patch if anything changed in between.
-		patch, err := json.Marshal(map[string]any{
-			"metadata": map[string]any{"resourceVersion": node.ResourceVersion},
-			"spec":     map[string]any{"taints": kept},
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := nodes.Patch(ctx, r.cfg.NodeName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			return err
-		}
-		removed = true
-		return nil
-	})
-	if err != nil {
-		if r.ctx.Err() == nil {
-			r.cfg.Log.Error("cannot take the startup taint off the node, which takes no pod until it is gone: may the agent get and patch nodes?",
-				"node", r.cfg.NodeName, "taint", key, "error", err)
-		}
-		return false
-	}
-	if stale {
-		// Left on: the next kick looks again.
-		return false
-	}
-	if removed {
-		r.cfg.Log.Info("took the startup taint off the node", "node", r.cfg.NodeName, "taint", key)
-	}
-	return true
 }
 
 // linkOf is the interface a pod's programs are on.

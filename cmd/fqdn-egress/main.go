@@ -24,7 +24,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -120,7 +119,6 @@ func runAgent(args []string) error {
 		vethPrefix = fs.String("veth-prefix", "eni", "the AWS VPC CNI's prefix of pods' host interfaces (its AWS_VPC_K8S_CNI_VETHPREFIX)")
 		staleAfter = fs.Duration("stale-policies-after", 0, "for how long the policies that were last read stay in force while the API cannot be asked for them; after that no pod has rules until it can (0: for as long as it takes)")
 		resolvConf = fs.String("resolv-conf", "/etc/resolv.conf", "where the resolvers are read from when -resolver is not given")
-		startTaint = fs.String("startup-taint", "", "the key of a taint the agent takes off its own node once it is ready there, for nodes that join with it so that no pod lands before the agent can cover it (default: none; needs get and patch on nodes)")
 		cniBin     = fs.String("cni-bin-dir", "", "the host's directory of CNI plugins as this process sees it. With -cni-conf-dir, the agent keeps its CNI plugin on the node, and a pod's start waits for the agent to put the programs on its interface (default: no plugin)")
 		cniConf    = fs.String("cni-conf-dir", "", "the host's directory of CNI configurations as this process sees it")
 		cniRun     = fs.String("cni-run-dir", "/run/fqdn-egress", "a directory the agent and its CNI plugin share: the same directory of the host, under the same path, for both")
@@ -174,11 +172,6 @@ func runAgent(args []string) error {
 	}
 	if *staleAfter < 0 {
 		return fmt.Errorf("-stale-policies-after is %s: it cannot be negative", *staleAfter)
-	}
-	if *startTaint != "" {
-		if problems := validation.IsQualifiedName(*startTaint); len(problems) > 0 {
-			return fmt.Errorf("-startup-taint %q is no taint key: %s", *startTaint, strings.Join(problems, "; "))
-		}
 	}
 	withPlugin := (*cniBin != "" || *cniConf != "") && !*cniRemove
 	if *cniRemove && (*cniBin == "" || *cniConf == "") {
@@ -257,7 +250,7 @@ func runAgent(args []string) error {
 	}
 	log.Info("loaded", "version", version, "node", *nodeName, "bpffs", opts.PinPath,
 		"resolvers", fmt.Sprint(trusted), "denied", fmt.Sprint(deniedRanges), "exceptions", fmt.Sprint(exceptions),
-		"api", apiAddress, "startupTaint", *startTaint, "cniPlugin", withPlugin)
+		"api", apiAddress, "cniPlugin", withPlugin)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -273,7 +266,7 @@ func runAgent(args []string) error {
 	metrics.CountEvents(a)
 	run := agent.RunConfig{
 		NodeName: *nodeName, Resync: *resync, StaleAfter: *staleAfter, Kube: kube, Dynamic: dyn, Watcher: links, Log: log,
-		Reach: reach, StartupTaint: *startTaint,
+		Reach: reach,
 	}
 	var installer *cni.Installer
 	if withPlugin {
@@ -315,7 +308,6 @@ func runAgent(args []string) error {
 			runner.Wait()
 			return fmt.Errorf("the CNI plugin's socket: %w", err)
 		}
-		installer.Changed = runner.Kick
 		alive := filepath.Join(*cniRun, cni.AliveFile)
 		plugin.Add(4)
 		go func() { defer plugin.Done(); cni.Serve(ctx, ln, runner.Cover, log) }()

@@ -207,11 +207,6 @@ func (r *Runner) Missed(notes []cni.Missed) {
 	}
 }
 
-// Kick has the agent look again at whether it covers its node, for the startup taint. For
-// what changes outside the agent's own rounds: the CNI plugin getting into the node's CNI
-// configuration.
-func (r *Runner) Kick() { r.r.kick() }
-
 // NotReady says why the agent is not ready, or nothing when it is: every pod of the node
 // gone over once without an error, and, with the CNI plugin, the plugin in the node's CNI
 // configuration.

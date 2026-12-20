@@ -40,9 +40,6 @@ type Installer struct {
 	// Entry is the plugin's configuration in the chain, strings only. Its type is set here.
 	Entry map[string]string
 	Log   *slog.Logger
-	// Changed, if set before Run, is called whenever the plugin gets into the node's CNI
-	// configuration or drops out of it.
-	Changed func()
 
 	mu      sync.Mutex
 	file    string // the configuration that holds the entry; "" while none does
@@ -160,7 +157,6 @@ func (i *Installer) watch() (<-chan struct{}, func()) {
 func (i *Installer) Ensure() bool {
 	file, err := i.ensure()
 	i.mu.Lock()
-	was := i.file
 	i.file, i.problem = file, ""
 	if err != nil {
 		i.file, i.problem = "", err.Error()
@@ -169,9 +165,6 @@ func (i *Installer) Ensure() bool {
 	said := i.said
 	i.said = say
 	i.mu.Unlock()
-	if (was == "") != (file == "") && i.Changed != nil {
-		i.Changed()
-	}
 	waiting := errors.Is(err, errNoConfiguration)
 	if say == said {
 		return err == nil || waiting

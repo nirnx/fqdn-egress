@@ -29,13 +29,6 @@ rules:
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
-  {{- if and .Values.startupTaint (not .Values.cleanup) }}
-  # Each agent takes the startup taint off its own node. RBAC cannot hold it to that one
-  # node, so this lets the agent's account change any node's labels, annotations and taints.
-  - apiGroups: [""]
-    resources: [nodes]
-    verbs: [get, patch]
-  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
