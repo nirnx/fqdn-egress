@@ -21,10 +21,12 @@ RUN go generate ./internal/datapath
 ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/fqdn-egress ./cmd/fqdn-egress
+    go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/ ./cmd/fqdn-egress ./cmd/fqdn-egress-cni
 
 # The agent runs as root with three capabilities and nothing else: no shell, no libc.
 FROM gcr.io/distroless/static-debian12:latest
 COPY --from=build /out/fqdn-egress /usr/local/bin/fqdn-egress
+# The CNI plugin, which the agent copies to the host when it is told to keep it there.
+COPY --from=build /out/fqdn-egress-cni /usr/local/bin/fqdn-egress-cni
 ENTRYPOINT ["/usr/local/bin/fqdn-egress"]
 CMD ["agent"]

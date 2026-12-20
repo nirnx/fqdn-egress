@@ -73,6 +73,10 @@ type RunConfig struct {
 	// and watching for new pods, so that nodes which join with that taint take no pod
 	// before the agent can put its programs on it. Empty: the node is left as it is.
 	StartupTaint string
+	// Installed reports whether the CNI plugin is in the node's CNI configuration, and if
+	// not, why. Given it, the agent is not ready and the startup taint stays until it is:
+	// the plugin is what holds a pod's start for the agent. Nil: there is no plugin.
+	Installed func() (bool, string)
 
 	// reachFor stands in for reachPatience in tests.
 	reachFor time.Duration
@@ -108,6 +112,10 @@ type runner struct {
 	queue    workqueue.TypedRateLimitingInterface[string]
 	ready    atomic.Bool
 	done     chan struct{}
+	// begun: the agent has gone over the node once, so it holds the policies and knows
+	// the node's pods. bell rings for whoever waits to hear of a pod or an interface.
+	begun atomic.Bool
+	bell  bell
 
 	// The startup taint. watching: the watch on the host's interfaces is in place, so the
 	// interface of a pod that lands on the node now is seen. working: the worker has a pod
@@ -269,6 +277,8 @@ func Start(ctx context.Context, a *Agent, cfg RunConfig) (*Runner, error) {
 		}
 		r.sweep()
 		cfg.Log.Info("went over the node", "node", cfg.NodeName, "pods", len(r.pods.GetStore().ListKeys()), "ready", r.ready.Load())
+		r.begun.Store(true)
+		r.bell.ring()
 
 		var workers sync.WaitGroup
 		defer workers.Wait()
@@ -509,6 +519,7 @@ func (r *runner) podChanged(obj any) {
 		}
 	}
 	r.queue.Add(key)
+	r.bell.ring()
 }
 
 func (r *runner) policyChanged(obj any, deleted bool) {
@@ -570,6 +581,7 @@ func (r *runner) linkChanged(ev LinkEvent) {
 	for _, k := range waiting {
 		r.queue.Add(k)
 	}
+	r.bell.ring()
 }
 
 func (r *runner) enqueueAll() {
@@ -599,13 +611,17 @@ func (r *runner) work() {
 	}
 }
 
-func (r *runner) reconcile(key string) {
-	var pod *corev1.Pod
+// reconcile brings a pod to what the API and the policies say now, and returns the pod it
+// went by (nil: gone) with what Agent.Reconcile said. The worker calls it, and the answer
+// to the CNI plugin does, for a pod whose start waits: the agent's own lock keeps the two
+// apart, and whichever read the older pod is followed by the other, because every change
+// of a pod is queued.
+func (r *runner) reconcile(key string) (pod *corev1.Pod, waiting bool, err error) {
 	if obj, exists, _ := r.pods.GetStore().GetByKey(key); exists {
 		pod, _ = obj.(*corev1.Pod)
 	}
 	_, had := r.a.linkOf(key)
-	waiting, err := r.a.Reconcile(key, pod)
+	waiting, err = r.a.Reconcile(key, pod)
 	link, has := r.a.linkOf(key)
 
 	r.mu.Lock()
@@ -646,6 +662,7 @@ func (r *runner) reconcile(key string) {
 	default:
 		r.queue.Forget(key)
 	}
+	return pod, waiting, err
 }
 
 func (r *runner) sweep() {
@@ -748,6 +765,13 @@ func (r *runner) kick() {
 func (r *runner) covers() bool {
 	if !r.ready.Load() || !r.watching.Load() || !r.policiesRead() || r.queue.Len() > 0 || r.working.Load() > 0 {
 		return false
+	}
+	// With the plugin, it is the plugin that holds a pod's start for the agent: the node
+	// takes pods once it is in the chain.
+	if r.cfg.Installed != nil {
+		if ok, _ := r.cfg.Installed(); !ok {
+			return false
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -879,8 +903,8 @@ func Serve(ctx context.Context, addr string, a *Agent, m *Metrics, r *Runner, re
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !r.Ready() {
-			http.Error(w, "the node's pods have not all been gone over without an error yet", http.StatusServiceUnavailable)
+		if why := r.NotReady(); why != "" {
+			http.Error(w, why, http.StatusServiceUnavailable)
 			return
 		}
 		fmt.Fprintln(w, "ok")

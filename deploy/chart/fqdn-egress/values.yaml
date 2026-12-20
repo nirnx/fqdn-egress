@@ -44,13 +44,39 @@ vethPrefix: eni
 # An agent that starts counts from its start, and needs the pods as well as the policies.
 stalePoliciesAfter: 0s
 
+# The CNI plugin: a pod's start waits for the agent. The agent copies a small plugin to the
+# node and adds it to the end of the AWS VPC CNI's chain. For every pod whose sandbox is
+# made, the plugin asks the agent and returns when the programs are on the pod's interface,
+# or when the agent says no policy selects the pod. The runtime starts no container before
+# that, so a pod never reads a DNS answer the programs did not see, also while the agent is
+# being restarted or upgraded: the pod waits for the next one.
+#
+# Without it the agent puts the programs on when it sees the interface appear, a moment
+# later; a pod that is quicker, or that starts while no agent runs, is refused what only a
+# name allows until its next DNS lookup after that.
+cni:
+  enabled: false
+  # The host's directories of CNI plugins and of CNI configurations, and a directory the
+  # agent and the plugin share. The agent mounts all three and writes to them.
+  binDir: /opt/cni/bin
+  confDir: /etc/cni/net.d
+  runDir: /run/fqdn-egress
+  # The longest a pod's start waits for the agent.
+  timeout: 10s
+  # What becomes of a pod when the agent has not given its word in that time. Ignore: it
+  # starts, as it would without the plugin, and the agent says so in its log and counts it
+  # (fqdn_egress_cni_unanswered_total). Fail: its sandbox is refused and the kubelet tries
+  # again, so no pod on the pod network starts on a node whose agent is not running. With
+  # Ignore, an agent that has not run for two minutes is not waited for at all.
+  failurePolicy: Ignore
+
 # The key of a startup taint: the agent takes it off its own node once it covers the node
-# (pods and policies read, every selected pod with its programs, the interfaces watched).
-# A pod that starts on a new node before that has no programs on its interface, so what
-# only a name allows it is refused until its next DNS lookup after the agent has caught
-# up. Nodes that join with this taint take no pod before that. The taint
-# has to be put on the nodes where they are made, for instance with Karpenter in the
-# NodePool:
+# (pods and policies read, every selected pod with its programs, the interfaces watched,
+# and with cni.enabled the plugin in the node's CNI configuration). On a node that has just
+# joined, pods can start before the agent's pod does: before its first round, and before
+# the CNI plugin is in the chain. Nodes that join with this taint take no pod before that.
+# The taint has to be put on the nodes where they are made, for instance with Karpenter in
+# the NodePool:
 #   startupTaints: [{key: fqdn-egress.nirnx.github.io/agent-not-ready, effect: NoSchedule}]
 # and the same key goes here. A pod that tolerates every taint (most DaemonSets) lands
 # anyway. With a key, the agent's account may get and patch nodes, all of them: RBAC cannot
@@ -89,9 +115,10 @@ limits:
 extraArgs: []
 
 # true: instead of the agent, every node runs `fqdn-egress cleanup`, which takes the programs
-# off all interfaces and deletes the maps. Set it, upgrade, wait for the rollout to finish
-# (a pod is ready when its node is clean), then uninstall the chart; an uninstall alone
-# leaves the programs in place until the nodes are replaced.
+# off all interfaces and deletes the maps, and with cni.enabled takes the CNI plugin off the
+# node first. Set it, upgrade, wait for the rollout to finish (a pod is ready when its node
+# is clean), then uninstall the chart; an uninstall alone leaves the programs in place
+# until the nodes are replaced, and the plugin until the VPC CNI next starts there.
 cleanup: false
 
 resources:

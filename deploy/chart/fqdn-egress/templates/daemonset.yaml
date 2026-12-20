@@ -23,6 +23,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
+      {{- /* `helm upgrade --reuse-values` from a release made before the plugin has no cni
+             values at all. */}}
+      {{- $cni := .Values.cni | default dict }}
       serviceAccountName: {{ include "fqdn-egress.fullname" . }}
       # The host's network namespace is where the pods' interfaces are. With this DNS policy
       # the agent's resolv.conf names the cluster's resolver, which it trusts by default.
@@ -45,6 +48,11 @@ spec:
             - -bpffs=/sys/fs/bpf/fqdn-egress
             - -wait
             - -listen=:{{ .Values.port }}
+            {{- if $cni.enabled }}
+            - -cni-bin-dir=/host/cni/bin
+            - -cni-conf-dir=/host/cni/net.d
+            - -cni-run-dir={{ $cni.runDir | default "/run/fqdn-egress" }}
+            {{- end }}
           {{- else }}
           args:
             - agent
@@ -59,6 +67,13 @@ spec:
             - -stale-policies-after={{ .Values.stalePoliciesAfter | default "0s" }}
             {{- with .Values.startupTaint }}
             - -startup-taint={{ . }}
+            {{- end }}
+            {{- if $cni.enabled }}
+            - -cni-bin-dir=/host/cni/bin
+            - -cni-conf-dir=/host/cni/net.d
+            - -cni-run-dir={{ $cni.runDir | default "/run/fqdn-egress" }}
+            - -cni-timeout={{ $cni.timeout | default "10s" }}
+            - -cni-failure-policy={{ $cni.failurePolicy | default "Ignore" }}
             {{- end }}
             - -flow-idle={{ .Values.flows.idle }}
             - -flow-linger={{ .Values.flows.linger }}
@@ -108,11 +123,37 @@ spec:
           volumeMounts:
             - name: bpffs
               mountPath: /sys/fs/bpf
+            {{- if $cni.enabled }}
+            - name: cni-bin
+              mountPath: /host/cni/bin
+            - name: cni-conf
+              mountPath: /host/cni/net.d
+            # The plugin runs on the host and is told this path: the same for both.
+            - name: cni-run
+              mountPath: {{ $cni.runDir | default "/run/fqdn-egress" }}
+            {{- end }}
       volumes:
         - name: bpffs
           hostPath:
             path: {{ .Values.bpffs }}
             type: Directory
+        {{- if $cni.enabled }}
+        {{- /* On a node that has just joined, the agent may be the first to want these: a
+               directory that has to be there already would hold its start, which is the
+               one thing that must not wait. */}}
+        - name: cni-bin
+          hostPath:
+            path: {{ $cni.binDir | default "/opt/cni/bin" }}
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: {{ $cni.confDir | default "/etc/cni/net.d" }}
+            type: DirectoryOrCreate
+        - name: cni-run
+          hostPath:
+            path: {{ $cni.runDir | default "/run/fqdn-egress" }}
+            type: DirectoryOrCreate
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
