@@ -109,9 +109,10 @@ had 62 at most. Both of the above come with it:
 - The maps' layout changes, because a rule holds its whole name. On each node, as its
   agent is replaced, connections that are open through fqdn-egress end and what was
   learned is learned again at each pod's next lookup.
-- The CRD changes. Apply the new one once every agent runs 1.4, and only then write the
-  longer names: an agent of 1.3 or earlier sets a whole policy aside when one of its names
-  is longer than it can hold.
+- The CRD changes. Apply the new one, before or after the agents, and write the longer
+  names only once every agent runs 1.4: an agent of 1.3 or earlier sets a whole policy
+  aside when one of its names is longer than it can hold, and takes away what the policy
+  allowed on its node.
 
 With the CNI plugin, a pod that starts on a node while its agent is being replaced waits
 for the new one; each agent brings its version of the plugin's binary.
