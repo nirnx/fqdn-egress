@@ -434,7 +434,7 @@ func TestNames(t *testing.T) {
 		{"x.deep.example.net", true},
 		{"deep.example.net", false},
 		{"x.example.net", false},
-		{long, true}, // longer than a rule can be, under a wildcard
+		{long, true}, // a long name under a short wildcard
 	}
 	for i, c := range cases {
 		addr := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
@@ -445,6 +445,63 @@ func TestNames(t *testing.T) {
 	}
 	if got := h.counter("dns_answers_unparsed"); got != 0 {
 		t.Errorf("dns_answers_unparsed = %d", got)
+	}
+}
+
+// A rule's name is as long as a name can be, and all of it counts.
+func TestLongNames(t *testing.T) {
+	h := load(t, nil)
+	l := func(c string, n int) string { return strings.Repeat(c, n) }
+	// 253 characters, 255 bytes in wire format: nothing longer is a name.
+	longest := l("a", 63) + "." + l("b", 63) + "." + l("c", 63) + "." + l("d", 58) + ".io"
+	// 251 characters after the "*.": the shortest name under it is as long as a name can be.
+	suffix := l("e", 61) + "." + l("f", 63) + "." + l("g", 63) + "." + l("h", 58) + ".io"
+	// Longer than the 62 characters a rule held up to 1.3.
+	registry := "example-domain-111122223333.d.codeartifact.us-east-1.amazonaws.com"
+	h.rules(h.if1, longest+" *."+suffix+" "+registry, 443)
+
+	end := func(name, tail string) string { return name[:len(name)-len(tail)] + tail }
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{longest, true},
+		{strings.ToUpper(longest), true},
+		{end(longest, ".ip"), false},                     // differs in its last byte alone
+		{"x" + longest[1:], false},                       // and in its first
+		{longest[:70] + "x" + longest[71:], false},       // and past what a rule used to hold
+		{longest[strings.Index(longest, ".")+1:], false}, // the end of a name is not the name
+		{"x." + suffix, true},
+		{"X." + strings.ToUpper(suffix), true},
+		{suffix, false},
+		{"x." + end(suffix, ".ip"), false},
+		{l("x", 63) + "." + suffix[strings.Index(suffix, ".")+1:], false}, // as long, under another suffix
+		{registry, true},
+		{"example-domain-111122223334.d.codeartifact.us-east-1.amazonaws.com", false},
+		{"x." + registry, false},
+	}
+	for i, c := range cases {
+		addr := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+		h.resolve(h.if1, c.name, record{a: addr, ttl: 60})
+		if got := h.connects(h.if1, addr, 443); got != c.want {
+			t.Errorf("%s: passed = %v, want %v", c.name, got, c.want)
+		}
+	}
+	if got := h.counter("dns_answers_unparsed"); got != 0 {
+		t.Errorf("dns_answers_unparsed = %d", got)
+	}
+
+	// The rules are read back from the maps as they were written.
+	back := map[string]bool{}
+	if err := scan(h.d.maps.FqdnNames, func(k *fqdnNameKey, _ *fqdnNameVal) {
+		back[dnsname.FromWire(k.Name[:])] = k.Wildcard == 1
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for name, wildcard := range map[string]bool{longest: false, suffix: true, registry: false} {
+		if got, ok := back[name]; !ok || got != wildcard {
+			t.Errorf("the maps do not hold %s as it was written (wildcard %v): %v", name, wildcard, back)
+		}
 	}
 }
 

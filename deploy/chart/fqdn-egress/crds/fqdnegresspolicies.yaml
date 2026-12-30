@@ -111,21 +111,19 @@ spec:
                                 Names ("api.example.com") and wildcards ("*.example.com"),
                                 with no dot at the end. A wildcard stands for one or more
                                 labels in front of its suffix, at any depth, and never for
-                                the suffix itself. Both need at least two labels. A name has
-                                at most 62 characters and 16 labels, and a wildcard's suffix
-                                62 characters and 15 labels; a longer name can only be
-                                covered by a wildcard, and a question with more than 16
-                                labels by none.
+                                the suffix itself. Both need at least two labels. An entry
+                                has at most 253 characters, which is as long as a name can
+                                be, a name at most 16 labels and a wildcard's suffix 15; a
+                                question with more than 16 labels is covered by none.
                               type: array
                               minItems: 1
                               maxItems: 64
                               items:
                                 type: string
+                                maxLength: 253
                                 anyOf:
-                                  - maxLength: 62
-                                    pattern: '^([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.){1,15}[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$'
-                                  - maxLength: 64
-                                    pattern: '^\*\.([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.){1,14}[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$'
+                                  - pattern: '^([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.){1,15}[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$'
+                                  - pattern: '^\*\.([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.){1,14}[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$'
                       ports:
                         description: >-
                           The ports the names of this rule may be reached on. One name can

@@ -7,9 +7,14 @@ import (
 	"strings"
 )
 
-// WireLen is the longest name or wildcard suffix a rule can hold, in wire format with its
-// terminator: NAME_LEN in bpf/fqdn_egress.c.
-const WireLen = 64
+// WireLen is what a rule holds of a name or a wildcard's suffix: wire format with its
+// terminator, zero padded. NAME_LEN in bpf/fqdn_egress.c. The longest name there is fits.
+const WireLen = 256
+
+// MaxLen is how long a name can be as it is written, without a dot at the end: 255 bytes
+// in wire format, which is all DNS gives a name. A wildcard counts with its "*.", because
+// the shortest name it covers is that much longer than its suffix.
+const MaxLen = 253
 
 // MaxLabels is how many labels the programs read of a question: MAX_QLABELS in
 // bpf/fqdn_egress.c. A name may have that many, and a wildcard's suffix one fewer, because
@@ -40,15 +45,13 @@ func Parse(s string) (Pattern, error) {
 	if most := MaxLabels - btoi(p.Wildcard); len(labels) > most {
 		return Pattern{}, fmt.Errorf("%q: more than %d labels", s, most)
 	}
-	wire := 1
 	for _, l := range labels {
 		if err := checkLabel(l); err != nil {
 			return Pattern{}, fmt.Errorf("%q: %w", s, err)
 		}
-		wire += 1 + len(l)
 	}
-	if wire > WireLen {
-		return Pattern{}, fmt.Errorf("%q: longer than %d bytes in wire format; a wildcard on its parent covers it", s, WireLen)
+	if n := len(p.String()); n > MaxLen {
+		return Pattern{}, fmt.Errorf("%q: %d characters, and no name has more than %d", s, n, MaxLen)
 	}
 	return p, nil
 }

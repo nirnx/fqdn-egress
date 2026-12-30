@@ -23,7 +23,6 @@ func TestParse(t *testing.T) {
 		"", "com", "*.com", "*", "a..b", "-a.example.com", "a-.example.com", "a.*.example.com",
 		"*.*.example.com", "exa mple.com", "example.com/path", "*example.com",
 		strings.Repeat("a", 64) + ".example.com",
-		strings.Repeat("a", 30) + "." + strings.Repeat("b", 30) + ".example.com", // 74 bytes of wire
 	}
 	for _, in := range bad {
 		if got, err := Parse(in); err == nil {
@@ -32,14 +31,49 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestWireLimit(t *testing.T) {
-	// 1+50 + 1+7 + 1+3 + 1 = 64: the longest that fits.
-	fits := strings.Repeat("a", 50) + ".example.com"
-	if _, err := Parse(fits); err != nil {
-		t.Errorf("Parse of a %d-byte name: %v", len(fits)+2, err)
+// A name is as long as DNS lets one be, and a wildcard as long as the shortest name it
+// covers can be.
+func TestLength(t *testing.T) {
+	// Labels of 63, 63, 63, 58 and 2: 253 characters, 255 bytes of wire.
+	longest := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 58) + ".io"
+	if len(longest) != MaxLen {
+		t.Fatalf("the test's name has %d characters", len(longest))
 	}
-	if _, err := Parse("a" + fits); err == nil {
-		t.Error("a name of 65 wire bytes was accepted")
+	p, err := Parse(longest)
+	if err != nil {
+		t.Fatalf("a name of %d characters: %v", len(longest), err)
+	}
+	w := p.Wire()
+	if w[WireLen-2] != 0 || w[WireLen-3] != 'o' {
+		t.Errorf("the longest name does not end where its wire format should: % x", w[WireLen-8:])
+	}
+	if got := FromWire(w[:]); got != longest {
+		t.Errorf("FromWire of the longest name = %q", got)
+	}
+	if _, err := Parse(longest + "."); err != nil {
+		t.Errorf("the dot at the end counted: %v", err)
+	}
+	if _, err := Parse("e" + longest); err == nil {
+		t.Errorf("a name of %d characters was accepted", len(longest)+1)
+	}
+
+	// "*." and a suffix of 251: the name it stands for has one more label, of a character at least.
+	suffix := longest[2:]
+	if _, err := Parse("*." + suffix); err != nil {
+		t.Errorf("a wildcard whose shortest name has %d characters: %v", len(suffix)+2, err)
+	}
+	if _, err := Parse("*.e" + suffix); err == nil {
+		t.Error("a wildcard that no name can be under was accepted")
+	}
+
+	// What 1.3 and earlier refused: more than 62 characters.
+	for _, name := range []string{
+		"example-domain-111122223333.d.codeartifact.us-east-1.amazonaws.com",
+		strings.Repeat("a", 30) + "." + strings.Repeat("b", 30) + ".example.com",
+	} {
+		if _, err := Parse(name); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

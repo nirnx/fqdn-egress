@@ -31,6 +31,15 @@ caches and the statistics' own cost in it.
 For comparison, the policy agent's own programs on the same interface took 360 to 380 ns a
 packet in bulk traffic and 510 to 590 ns in sparse traffic.
 
+The figures for DNS answers are of 1.3, whose rules held names of 62 characters. Since 1.4
+a rule holds a name of any length, and looking an answer's name up costs more: once for
+the name, and once for each wildcard that could cover it. That was not measured again on
+the node. On the machine the programs are developed on, where the table's first column
+comes out three to four times lower, an answer for a name of the policy with one address
+went from 0.38 to 0.52 µs, one under a wildcard two labels up from 1.54 to 1.93 µs, and
+one for a name without a rule from 0.33 to 0.60 µs; a DNS query and every other packet
+cost what they did.
+
 Whether the rule behind a connection is still in force is looked up about every quarter
 of a second of a connection's life and not for every packet. Looked up for every packet it
 was 35 ns more of the program alone, and 30 to 70 ns more a packet in live bulk traffic.
@@ -54,7 +63,7 @@ that spread; the request figures were steady to a percent or so.
 
 ## On a node
 
-The maps take 20 MiB of kernel memory at their default sizes, whatever is in them, and the
+The maps take 23 MiB of kernel memory at their default sizes, whatever is in them, and the
 agent 35 MB.
 
 The agent is not in the path of packets: over a quarter of an hour of these tests (58,000

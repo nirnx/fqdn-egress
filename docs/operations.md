@@ -88,9 +88,30 @@ Worth an alert:
 Upgrades restart the agents; the programs are replaced in place and the maps are kept.
 
 A release that changes the maps' layout says so: connections that are open through
-fqdn-egress then end at the upgrade, and the record of whose interface is whose starts
-anew, so a pod whose sandbox was made again moments before waits for the API to show its
-new address.
+fqdn-egress then end at the upgrade, a pod reaches a name again once it has looked it up
+again, and the record of whose interface is whose starts anew, so a pod whose sandbox was
+made again moments before waits for the API to show its new address.
+
+`helm upgrade` leaves the CRD as it is: Helm installs what a chart has in `crds` and never
+changes it. A release that changes the CRD says so, and the new one is applied by hand
+(with Flux, `upgrade.crds: CreateReplace` on the HelmRelease does it):
+
+```sh
+helm show crds oci://ghcr.io/nirnx/charts/fqdn-egress --version <version> \
+  | kubectl apply --server-side -f -
+```
+
+### To 1.4
+
+1.4 lets an entry of `fqdns` be as long as a name can be, 253 characters; up to 1.3 a name
+had 62 at most. Both of the above come with it:
+
+- The maps' layout changes, because a rule holds its whole name. On each node, as its
+  agent is replaced, connections that are open through fqdn-egress end and what was
+  learned is learned again at each pod's next lookup.
+- The CRD changes. Apply the new one once every agent runs 1.4, and only then write the
+  longer names: an agent of 1.3 or earlier sets a whole policy aside when one of its names
+  is longer than it can hold.
 
 With the CNI plugin, a pod that starts on a node while its agent is being replaced waits
 for the new one; each agent brings its version of the plugin's binary.

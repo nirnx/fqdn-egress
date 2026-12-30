@@ -52,8 +52,9 @@ type fqdnDnsWork struct {
 	Qlen     uint32
 	Qtype    uint16
 	Qclass   uint16
-	Nk       fqdnNameKey
 	_        [4]byte
+	Name     [32]uint64
+	Nk       fqdnNameKey
 	Now      uint64
 	Ifindex  uint32
 	Rule     uint32
@@ -98,7 +99,7 @@ type fqdnNameKey struct {
 	_        structs.HostLayout
 	Ifindex  uint32
 	Wildcard uint8
-	Name     [64]uint8
+	Name     [256]uint8
 	Pad      [3]uint8
 }
 

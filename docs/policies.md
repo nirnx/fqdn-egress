@@ -36,8 +36,9 @@ A policy has to be there before the pods it selects: see
 - A wildcard `*.example.com` allows every name below `example.com`, at any depth, and not
   `example.com` itself.
 - Both need at least two labels.
-- A name has at most 62 characters and 16 labels. A longer one can only be covered by a
-  wildcard, and a lookup of a name with more than 16 labels by none.
+- An entry has at most 253 characters, which is as long as DNS lets a name be, and a name
+  at most 16 labels. A lookup of a name with more than 16 labels is covered by no rule.
+  (Up to 1.3 a name had 62 characters at most.)
 
 ## Ports
 

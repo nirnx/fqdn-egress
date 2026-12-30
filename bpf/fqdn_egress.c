@@ -42,7 +42,8 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-#define NAME_LEN     64		/* longest name or wildcard suffix in a rule, in wire format */
+#define NAME_LEN     256		/* a name or wildcard suffix in a rule, in wire format: as long as a name can be */
+#define LABEL_LEN    64		/* one label of a name, which is 63 bytes at most */
 #define MAX_QLABELS  16		/* a question with more labels matches no rule; a power of two */
 #define MAX_PORTS    8
 #define MAX_ANSWERS  32		/* records of an answer that are read, and addresses kept; a power of two */
@@ -269,7 +270,7 @@ struct dns_work {
 	__u32 labels;
 	__u32 ok;		/* the root was reached */
 	__u64 hash;		/* of its labels, in lower case */
-	__u64 label[NAME_LEN / 8];
+	__u64 label[LABEL_LEN / 8];
 	__u8 starts[MAX_QLABELS];	/* where each of its first labels begins in the name */
 
 	/* The question. */
@@ -279,6 +280,7 @@ struct dns_work {
 	__u32 qlen;		/* its name's length with the root */
 	__be16 qtype;
 	__be16 qclass;
+	__u64 name[NAME_LEN / 8];	/* the name a rule is looked up by: the question's, or the end of it */
 	struct name_key nk;
 
 	/* The answer. */
@@ -454,12 +456,12 @@ static long walk_step(__u64 step, void *arg)
 		w->starts[w->labels & (MAX_QLABELS - 1)] = w->len;
 	w->labels++;
 	w->len += 1 + n;
-	for (i = 0; i < NAME_LEN / 8; i++)
+	for (i = 0; i < LABEL_LEN / 8; i++)
 		w->label[i] = 0;
 	if (bpf_skb_load_bytes(a->skb, w->base + pos + 1, w->label, n) < 0)
 		return 1;
 	h = (w->hash ^ n) * MIX;
-	for (i = 0; i < NAME_LEN / 8; i++) {
+	for (i = 0; i < LABEL_LEN / 8; i++) {
 		h = (h ^ lower8(w->label[i])) * MIX;
 		h ^= h >> 29;
 	}
@@ -543,12 +545,12 @@ static __always_inline struct name_val *find_rule(struct __sk_buff *skb, struct 
 		if (len < 2 || len > NAME_LEN)
 			continue;
 		for (j = 0; j < NAME_LEN / 8; j++)
-			w->label[j] = 0;
-		if (bpf_skb_load_bytes(skb, w->base + DNS_HDR + start, w->label, len) < 0)
+			w->name[j] = 0;
+		if (bpf_skb_load_bytes(skb, w->base + DNS_HDR + start, w->name, len) < 0)
 			return 0;
 		for (j = 0; j < NAME_LEN / 8; j++)
-			w->label[j] = lower8(w->label[j]);
-		__builtin_memcpy(w->nk.name, w->label, NAME_LEN);
+			w->name[j] = lower8(w->name[j]);
+		__builtin_memcpy(w->nk.name, w->name, NAME_LEN);
 		w->nk.wildcard = i ? 1 : 0;
 		nv = bpf_map_lookup_elem(&fqdn_names, &w->nk);
 		if (nv) {
